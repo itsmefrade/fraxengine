@@ -107,7 +107,8 @@ def git(*args):
 
 SOURCE_EXCLUDE_DIRS = {'target', 'target-asm', 'target-scalar', 'target-simd', 'dev-media', 'dist', 'node_modules', '__pycache__', '.git',
                        'fixtures', 'results', 'lab', 'media', 'draft', 'rawfixtures', 'refs'}
-SOURCE_EXCLUDE_SUFFIX = {'.wasm', '.mkv', '.mp4', '.m2ts', '.mov', '.ts', '.hevc', '.yuv', '.out', '.ref', '.wout', '.log'}
+SOURCE_EXCLUDE_SUFFIX = {'.wasm', '.mkv', '.mp4', '.m2ts', '.mov', '.ts', '.hevc', '.yuv', '.out', '.ref', '.wout', '.log',
+                         '.h265', '.s16le', '.s24le', '.thd', '.nal', '.sup'}
 
 def make_source_archive(dest):
     """Corresponding source for the WASM binaries (LGPL): `git archive HEAD` of the committed tree (never the dirty working tree)."""
@@ -118,7 +119,9 @@ def make_source_archive(dest):
         parts = Path(ti.name).parts
         if any(p in SOURCE_EXCLUDE_DIRS for p in parts):
             return None
-        if Path(ti.name).suffix in SOURCE_EXCLUDE_SUFFIX and 'testdata' not in parts:
+        if Path(ti.name).suffix in SOURCE_EXCLUDE_SUFFIX:
+            return None
+        if Path(ti.name).suffix == '.bin' and 'tests' in parts:
             return None
         if ti.issym() or ti.islnk():
             return None
