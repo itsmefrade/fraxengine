@@ -16,12 +16,17 @@
 
 **[Build from source](#installation)** · [Quick start](#quick-start) · [Release notes](https://github.com/itsmefrade/fraxengine/releases/latest)
 
-## Origin
+## Architecture and origins
 
-FraxEngine is a browser port of [AetherEngine](https://github.com/superuser404notfound/AetherEngine) by Vincent Herbst,
-a media player engine for Apple platforms. The goal is the same; the stack is not: Rust compiled to WebAssembly,
-WebCodecs, Media Source and WebGPU instead of FFmpeg, VideoToolbox and AVPlayer. What came from where is in
-[NOTICE.md](NOTICE.md); what is different is in [CHANGES.md](CHANGES.md).
+FraxEngine is a Rust and WebAssembly media engine for browsers. It began as a port of Vincent Herbst’s
+[AetherEngine](https://github.com/superuser404notfound/AetherEngine) and has since evolved into a distinct
+implementation with its own browser-native architecture.
+
+FraxEngine’s Rust demuxer reads Matroska, MP4 and MPEG-TS. Depending on the video format, the engine feeds
+a video element through Media Source or decodes frames with WebCodecs and renders them with WebGPU.
+It retains algorithms adapted from AetherEngine for spatial audio and Dolby Vision metadata processing.
+
+See [CHANGES.md](CHANGES.md) for an architectural comparison and [NOTICE.md](NOTICE.md) for attribution.
 
 **Research-grade.** Chrome on macOS is the primary test platform.
 

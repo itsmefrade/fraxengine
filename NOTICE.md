@@ -1,6 +1,10 @@
 # Notice
 
-FraxEngine is a browser port of **AetherEngine**.
+FraxEngine began as a browser port of Vincent Herbst’s **AetherEngine**. It has since developed its own
+Rust and WebAssembly architecture for browser playback. Parts of the engine still use code and algorithms
+adapted from AetherEngine, including [audio bed regression](rust/aether-audio/src/bed_regression.rs),
+[spatial audio placement](rust/aether-audio/src/placement.rs) and
+[Dolby Vision RPU validation](rust/aether-dovi/src/rpu.rs).
 
 | | |
 | --- | --- |
