@@ -460,6 +460,7 @@ fn kind_of(stream_type: u8, descriptors: &[(u8, Vec<u8>)]) -> Option<(Kind, Trac
         0x24 => (Kind::Hevc, TrackKind::Video, "hevc"),
         0xea => (Kind::Vc1, TrackKind::Video, "vc1"),
         0x0f => (Kind::Aac, TrackKind::Audio, "aac"),
+        0x03 | 0x04 => (Kind::Mpa, TrackKind::Audio, "mp2"),
         0x80 => (Kind::Plain, TrackKind::Audio, "pcm_bluray"),
         0x81 => (Kind::Ac3, TrackKind::Audio, "ac3"),
         0x82 | 0x85 | 0x86 | 0xa2 => (Kind::Dts, TrackKind::Audio, "dts"),
@@ -722,8 +723,11 @@ impl TsIndex {
 
     /// First byte range of the file (aligned to units) that no session has covered.
     fn first_gap(&self) -> Option<(u64, u64)> {
+        self.first_gap_from(self.layout.first)
+    }
+
+    fn first_gap_from(&self, mut at: u64) -> Option<(u64, u64)> {
         let end = self.layout.first + (self.len.saturating_sub(self.layout.first) / self.stride()) * self.stride();
-        let mut at = self.layout.first;
         for &(a, b) in &self.covered {
             if a > at {
                 return Some((at, a.min(end)));
@@ -798,11 +802,12 @@ impl TsIndex {
     }
 
     /// Indexes up to `max_bytes` further along the file. Returns the new packets (sorted by position).
-    pub fn index_more(&mut self, src: &dyn ByteSource, max_bytes: u64) -> Result<Vec<PacketRef>, Error> {
+    pub fn index_step(&mut self, src: &dyn ByteSource, max_bytes: u64, goal: crate::IndexGoal) -> Result<(Vec<PacketRef>, bool), Error> {
         let stride = self.stride();
         let end_aligned = self.layout.first + (self.len.saturating_sub(self.layout.first) / stride) * stride;
         let mut done = 0u64;
         let mut out = Vec::new();
+        let mut flushed_end = false;
         while done < max_bytes && !self.complete {
             let limit = self.covered.iter().find(|&&(a, _)| a > self.frontier).map_or(end_aligned, |&(a, _)| a);
             if self.frontier + stride > limit {
@@ -810,8 +815,15 @@ impl TsIndex {
                 // and continue at the next gap.
                 let mut sess = std::mem::replace(&mut self.session, Session::new(&self.routes, None, 0));
                 out.extend(self.finish_session(&mut sess, limit != end_aligned));
-                match self.first_gap() {
-                    None => self.complete = true,
+                // A chain of seek windows can leave holes on both sides of
+                // the frontier. Only an explicit scan may go back to fill one.
+                let floor = if goal == crate::IndexGoal::Playback { limit } else { self.layout.first };
+                match self.first_gap_from(floor) {
+                    None => {
+                        self.complete = self.first_gap().is_none();
+                        flushed_end = true;
+                        break;
+                    }
                     Some((a, _)) => {
                         self.frontier = a;
                         self.session = self.new_session(a);
@@ -831,7 +843,9 @@ impl TsIndex {
         }
         self.note(&out);
         out.sort_by_key(|p| (p.offset, p.inner));
-        Ok(out)
+        // Only signal EOF after the session flush above, even if the
+        // byte budget stopped exactly at the last transport packet.
+        Ok((out, self.complete || flushed_end))
     }
 
     /// Makes sure `[from, to)` is indexed. A range beyond the live position becomes the new live position
@@ -860,6 +874,12 @@ impl TsIndex {
             }
         }
         if self.first_gap().is_none() {
+            // A seek window may itself reach EOF and close the last gap.
+            // Playback will see a complete index immediately in that case.
+            if !self.complete && self.frontier + stride > self.len {
+                let mut session = std::mem::replace(&mut self.session, Session::new(&self.routes, None, 0));
+                out.extend(self.finish_session(&mut session, false));
+            }
             self.complete = true;
         }
         self.note(&out);

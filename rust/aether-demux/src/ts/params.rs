@@ -43,6 +43,7 @@ pub(super) fn probe(kind: Kind, es: &[u8], info: &mut TrackInfo) -> bool {
         Kind::TrueHd => truehd(es, info),
         Kind::Dts => dts(es, info),
         Kind::Aac => aac(es, info),
+        Kind::Mpa => mpa(es, info),
         Kind::Plain => info.codec == "pcm_bluray" && lpcm(es, info) || info.kind == TrackKind::Subtitle,
     }
 }
@@ -422,6 +423,15 @@ fn aac(es: &[u8], info: &mut TrackInfo) -> bool {
     info.sample_rate = Some(rate);
     info.channels = Some(ch);
     info.codec_string = Some(format!("mp4a.40.{}", pb / 1000));
+    true
+}
+
+fn mpa(es: &[u8], info: &mut TrackInfo) -> bool {
+    let Some(i) = (0..es.len().saturating_sub(4)).find(|&i| frame::mpa_header(&es[i..]).is_some()) else { return false };
+    let (_, rate, ch, _, layer) = frame::mpa_header(&es[i..]).unwrap();
+    info.sample_rate = Some(rate);
+    info.channels = Some(ch);
+    info.codec = format!("mp{layer}");
     true
 }
 

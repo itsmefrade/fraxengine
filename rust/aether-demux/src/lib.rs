@@ -23,6 +23,14 @@ pub use ts::TimelineBreak;
 #[cfg(unix)]
 pub use source::FileSource;
 
+/// A catalogue scan backfills ranges skipped by a seek. Playback ends at
+/// the end of the current run even when the whole-file index is sparse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexGoal {
+    All,
+    Playback,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Source(String),
@@ -73,6 +81,44 @@ pub struct DolbyVisionRecord {
     pub bytes: Vec<u8>,
 }
 
+/// What the container says about a video track's scan (Matroska `FlagInterlaced` / `FieldOrder`, MP4 `fiel`). The field
+/// order is the display order, the one a viewer means by "top field first": the coded-versus-displayed pairs fold into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerScan {
+    Progressive,
+    TopFieldFirst,
+    BottomFieldFirst,
+    /// Interlaced, with no usable field order.
+    Interlaced,
+}
+
+impl ContainerScan {
+    /// A Matroska `FieldOrder` / QuickTime `fiel` detail code of an interlaced track: 1 and 14 show the top field first (14 stores
+    /// the bottom one first), 6 and 9 the bottom field (9 stores the top one first). 0 is progressive, as FFmpeg reads it.
+    pub fn from_field_order(code: u64) -> Self {
+        match code {
+            0 => Self::Progressive,
+            1 | 14 => Self::TopFieldFirst,
+            6 | 9 => Self::BottomFieldFirst,
+            _ => Self::Interlaced,
+        }
+    }
+
+    /// The same order for a track known to be interlaced: a progressive code there means no usable order.
+    pub fn interlaced(self) -> Self {
+        if self == Self::Progressive { Self::Interlaced } else { self }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Progressive => "progressive",
+            Self::TopFieldFirst => "tff",
+            Self::BottomFieldFirst => "bff",
+            Self::Interlaced => "interlaced",
+        }
+    }
+}
+
 /// What the container says about a video track's colour (MP4 `colr` / `mdcv` / `clli`, Matroska `Colour`).
 /// A field the container leaves out or marks unspecified is `None`.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -113,6 +159,8 @@ pub struct TrackInfo {
     pub codec_private: Vec<u8>,
     pub dolby_vision: Option<DolbyVisionRecord>,
     pub color: Option<ColorInfo>,
+    /// Video: progressive or interlaced as the container states it; `None` when it does not.
+    pub scan: Option<ContainerScan>,
     /// Ticks per second of `pts`, `dts` and `duration` for this track.
     pub timescale: u32,
     pub language: Option<String>,
@@ -191,6 +239,7 @@ pub(crate) fn tracks_from_mkv(parsed: &[mkv::Track<'_>], _scale: u64) -> Vec<Tra
             codec_private: t.codec_private.map(<[u8]>::to_vec).unwrap_or_default(),
             dolby_vision: t.dolby_vision.map(|(box_type, bytes)| DolbyVisionRecord { box_type, bytes: bytes.to_vec() }),
             color: t.color.clone(),
+            scan: t.scan,
             timescale: 1_000_000_000,
             language: t.language.map(str::to_owned),
             name: t.name.map(str::to_owned),
@@ -216,6 +265,7 @@ pub struct Demuxer {
     container: Container,
     tracks: Vec<TrackInfo>,
     packets: Vec<PacketRef>,
+    video_keys: std::sync::OnceLock<(u64, Vec<usize>)>,
     duration_ns: Option<u64>,
     omitted_tracks: usize,
     fragmented: bool,
@@ -249,7 +299,20 @@ fn merge_packets(all: &mut Vec<PacketRef>, mut new: Vec<PacketRef>) -> usize {
     new.sort_by_key(|p| (p.offset, p.inner, p.track));
     let key = |p: &PacketRef| (p.offset, p.inner, p.track);
     let first = key(&new[0]);
+    // Continuous reads normally extend the tail. Move the batch without cloning each packet.
+    if all.last().is_none_or(|p| key(p) < first) {
+        let count = new.len();
+        if all.is_empty() { *all = new; } else { all.append(&mut new); }
+        return count;
+    }
     let at = all.partition_point(|p| key(p) < first);
+    // A backward seek commonly fills a hole before a large indexed suffix. Move that
+    // suffix once in-place rather than allocating and cloning it packet by packet.
+    if key(new.last().unwrap()) < key(&all[at]) {
+        let count = new.len();
+        all.splice(at..at, new);
+        return count;
+    }
     let tail: Vec<PacketRef> = all.split_off(at);
     let before = all.len() + tail.len();
     let (mut i, mut j) = (0, 0);
@@ -309,6 +372,7 @@ impl Demuxer {
     fn open_raw((idx, first): (raw::RawIndex, Vec<PacketRef>)) -> Self {
         let mut d = Self {
             container: Container::Raw,
+            video_keys: Default::default(),
             tracks: idx.tracks.clone(),
             packets: Vec::new(),
             duration_ns: idx.duration_ns(),
@@ -346,6 +410,7 @@ impl Demuxer {
         let m = mkv::MkvLazy::open(src)?;
         Ok(Self {
             container: Container::Matroska,
+            video_keys: Default::default(),
             tracks: m.tracks.clone(),
             packets: Vec::new(),
             duration_ns: m.duration_ns,
@@ -364,6 +429,7 @@ impl Demuxer {
         let (m, packets) = mp4::Mp4Lazy::open(src).map_err(Error::Mp4)?;
         let mut d = Self {
             container: Container::Mp4,
+            video_keys: Default::default(),
             tracks: m.track_infos(),
             packets,
             duration_ns: m.header_duration_ns(),
@@ -397,6 +463,7 @@ impl Demuxer {
         let m = mp4::read(src).map_err(Error::Mp4)?;
         Ok(Self {
             container: Container::Mp4,
+            video_keys: Default::default(),
             tracks: m.tracks,
             packets: m.packets,
             duration_ns: m.duration_ns,
@@ -416,6 +483,7 @@ impl Demuxer {
         let packets = idx.take_initial();
         let mut d = Self {
             container: Container::MpegTs,
+            video_keys: Default::default(),
             tracks: idx.tracks.clone(),
             packets: Vec::new(),
             duration_ns: idx.duration_ns(),
@@ -457,6 +525,15 @@ impl Demuxer {
     pub fn duration_ns(&self) -> Option<u64> {
         self.duration_ns
     }
+    /// After the start scan, resolve an ambiguous Matroska Duration without
+    /// changing the packet cursor. A zero-based file needs no additional I/O.
+    pub fn settle_duration(&mut self, src: &dyn ByteSource) -> Option<u64> {
+        if let Some(m) = self.mkv.as_mut() {
+            m.settle_duration(src, self.packets.iter().map(|p| (p.track, p.pts, p.offset)));
+            self.duration_ns = m.duration_ns;
+        }
+        self.duration_ns
+    }
     /// Tracks the reader could not use (encrypted, external data, malformed, unsupported codec).
     pub fn omitted_tracks(&self) -> usize {
         self.omitted_tracks
@@ -465,6 +542,20 @@ impl Demuxer {
     pub fn is_complete(&self) -> bool {
         self.complete
     }
+
+    /// For Matroska the actual indexed intervals are known. A short hole
+    /// between two previous seeks can contain audio or subtitle packets even
+    /// when it is smaller than the next video frame.
+    pub fn crosses_index_gap(&self, previous: &PacketRef, next: &PacketRef, tolerance: u64) -> bool {
+        if self.complete || next.offset <= previous.offset {
+            return false;
+        }
+        if let Some(m) = &self.mkv {
+            return m.crosses_gap(previous.offset, next.offset);
+        }
+        next.offset > previous.offset.saturating_add(u64::from(previous.size) * 2).saturating_add(tolerance)
+    }
+
     /// MPEG-TS: timeline jumps that were removed from the timestamps (so far indexed).
     pub fn timeline_breaks(&self) -> &[TimelineBreak] {
         self.ts.as_ref().map_or(&[], |t| &t.breaks[..])
@@ -472,27 +563,43 @@ impl Demuxer {
 
     /// Indexes roughly `max_bytes` of the source beyond what is indexed. Returns the number of packets added.
     pub fn index_more(&mut self, src: &dyn ByteSource, max_bytes: u64) -> Result<usize, Error> {
+        self.index_step(src, max_bytes, IndexGoal::All).map(|(added, _)| added)
+    }
+
+    /// Called when an in-order reader exhausts its current packet list. Returns
+    /// false only after the last batch (including buffered PES) was delivered.
+    /// Earlier missing ranges still belong to `seek_to` and `index_all`.
+    pub fn advance_playback(&mut self, src: &dyn ByteSource, max_bytes: u64) -> Result<bool, Error> {
+        let (added, end) = self.index_step(src, max_bytes.max(1), IndexGoal::Playback)?;
+        Ok(added != 0 || !end)
+    }
+
+    fn index_step(&mut self, src: &dyn ByteSource, max_bytes: u64, goal: IndexGoal) -> Result<(usize, bool), Error> {
         if let Some(r) = self.raw.as_mut() {
             let upd = r.index_more(src, max_bytes)?;
-            return Ok(self.apply_raw(upd));
+            return Ok((self.apply_raw(upd), self.complete));
         }
         if self.complete {
-            return Ok(0);
+            return Ok((0, true));
         }
         let mut added = 0;
+        let mut end = false;
         if let Some(ts) = self.ts.as_mut() {
-            let new = ts.index_more(src, max_bytes)?;
+            let (new, eof) = ts.index_step(src, max_bytes, goal)?;
+            end = eof;
             self.complete = ts.is_complete();
             self.tracks = ts.tracks.clone();
             added += merge_packets(&mut self.packets, new);
         }
         if let Some(m) = self.mkv.as_mut() {
-            let new = m.index_more(src, max_bytes)?;
+            let (new, eof) = m.index_step(src, max_bytes, goal)?;
+            end = eof;
             self.complete = m.complete;
             added += merge_packets(&mut self.packets, new.into_iter().map(mkv_packet).collect());
         }
         if let Some(m) = self.mp4.as_mut() {
-            let new = m.index_more(src, max_bytes).map_err(Error::Mp4)?;
+            let (new, eof) = m.index_step(src, max_bytes, goal).map_err(Error::Mp4)?;
+            end = eof;
             self.complete = m.complete;
             self.fragments = m.fragments.clone();
             added += merge_packets(&mut self.packets, new);
@@ -500,7 +607,7 @@ impl Demuxer {
                 self.duration_ns = self.mp4_duration();
             }
         }
-        Ok(added)
+        Ok((added, end || self.complete))
     }
 
     /// Makes sure the data stored right after `packet` is indexed. A `seek_to` leaves unindexed spans
@@ -546,6 +653,7 @@ impl Demuxer {
         while !self.complete {
             self.index_more(src, u64::MAX)?;
         }
+        self.settle_duration(src);
         Ok(())
     }
 
@@ -553,6 +661,10 @@ impl Demuxer {
     /// corrupt or cut cluster). The packets stored there are missing from `packets()`.
     pub fn damaged_spans(&self) -> usize {
         self.mkv.as_ref().map_or(0, |m| m.damaged)
+    }
+    /// Matroska: the `damaged_spans` that left a hole in the film (the rest of a cluster or more), not a single block.
+    pub fn lost_spans(&self) -> usize {
+        self.mkv.as_ref().map_or(0, |m| m.lost)
     }
     /// Why Matroska tracks were left out (one line per track).
     pub fn omitted_track_reasons(&self) -> &[String] {
@@ -572,6 +684,24 @@ impl Demuxer {
         Ok(())
     }
 
+    /// Append an unmodified payload straight after an existing record. Transport
+    /// streams and compressed Matroska blocks need their own reconstruction space.
+    pub fn append_packet(&self, src: &dyn ByteSource, packet: &PacketRef, out: &mut Vec<u8>) -> Result<(), Error> {
+        if self.ts.is_some() || self.mkv.as_ref().is_some_and(|m| m.steps.contains_key(&packet.track)) {
+            let mut decoded = Vec::new();
+            self.read_packet(src, packet, &mut decoded)?;
+            out.extend_from_slice(&decoded);
+            return Ok(());
+        }
+        let at = out.len();
+        out.resize(at.checked_add(packet.size as usize).ok_or(Error::Format("packet size overflow"))?, 0);
+        if let Err(error) = read_exact_at(src, packet.offset, &mut out[at..]) {
+            out.truncate(at);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Index (into `packets()`) of the keyframe at or before `target_pts`
     /// (track ticks) whose bitstream confirms it. Falls back to earlier
     /// candidates when a flagged keyframe is not decodable on its own.
@@ -580,18 +710,42 @@ impl Demuxer {
         self.seek_in(src, track, target_pts, 0, u64::MAX)
     }
 
+    // Only flat MP4 has a fixed packet table from open. Keep one video's indexes, never audio
+    // or packet payloads. Equal timestamps retain storage order, including the last-wins tie.
+    fn video_keys(&self, track: u64, target: i64) -> Option<&[usize]> {
+        if self.container != Container::Mp4 || self.fragmented || !self.complete ||
+            !self.tracks.iter().any(|t| t.id == track && t.kind == TrackKind::Video) {
+            return None;
+        }
+        let (id, keys) = self.video_keys.get_or_init(|| {
+            let mut keys: Vec<_> = self.packets.iter().enumerate()
+                .filter(|(_, p)| p.track == track && p.keyframe && p.presentation)
+                .map(|(i, _)| i).collect();
+            keys.sort_by_key(|&i| self.packets[i].pts);
+            (track, keys)
+        });
+        if *id != track { return None; }
+        Some(&keys[..keys.partition_point(|&i| self.packets[i].pts <= target)])
+    }
+
     fn seek_in(&self, src: &dyn ByteSource, track: u64, target_pts: i64, min_offset: u64, max_offset: u64) -> Result<usize, Error> {
         let info = self.tracks.iter().find(|t| t.id == track).ok_or(Error::NoSuchTrack)?;
-        let mut candidates: Vec<usize> = self
-            .packets
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.track == track && p.keyframe && p.presentation && p.pts <= target_pts && p.offset >= min_offset && p.offset < max_offset)
-            .map(|(i, _)| i)
-            .collect();
-        candidates.sort_by_key(|&i| self.packets[i].pts);
+        let mut candidates;
+        let keys = if let Some(keys) = self.video_keys(track, target_pts) {
+            keys
+        } else {
+            // Lazy indexes are in byte order. Visit only the requested cluster/fragment.
+            let start = self.packets.partition_point(|p| p.offset < min_offset);
+            let end = self.packets.partition_point(|p| p.offset < max_offset);
+            candidates = (start..end).filter(|&i| {
+                let p = &self.packets[i];
+                p.track == track && p.keyframe && p.presentation && p.pts <= target_pts
+            }).collect::<Vec<_>>();
+            candidates.sort_by_key(|&i| self.packets[i].pts);
+            &candidates
+        };
         let mut buf = Vec::new();
-        for &i in candidates.iter().rev().take(16) {
+        for &i in keys.iter().rev().filter(|&&i| (min_offset..max_offset).contains(&self.packets[i].offset)).take(16) {
             self.read_packet(src, &self.packets[i], &mut buf)?;
             if verify_keyframe(info, &buf) {
                 return Ok(i);
@@ -744,11 +898,88 @@ impl Demuxer {
         Ok(None)
     }
 
+    /// Where a jump to `target_pts` (track ticks) would start, without moving the cursor or indexing: the keyframe at or
+    /// before it, as (its pts, its byte offset). Matroska answers from its Cues (the cluster's offset), read once if the
+    /// first seek has not read them yet (the same bytes it would read); the rest from the keyframes already indexed.
+    /// None when nothing is known yet.
+    pub fn key_point(&mut self, src: &dyn ByteSource, track: u64, target_pts: i64) -> Option<(i64, u64)> {
+        if let Some(m) = self.mkv.as_mut() {
+            let _ = m.ensure_cues(src);
+        }
+        if let Some(found) = self.mkv.as_ref().and_then(|m| m.cue_before(track, target_pts)) {
+            return Some(found);
+        }
+        if let Some(keys) = self.video_keys(track, target_pts) {
+            let p = &self.packets[*keys.last()?];
+            return Some((p.pts, p.offset));
+        }
+        self.packets
+            .iter()
+            .filter(|p| p.track == track && p.keyframe && p.presentation && p.pts <= target_pts)
+            .max_by_key(|p| p.pts)
+            .map(|p| (p.pts, p.offset))
+    }
+
+    /// A Matroska text packet spanning the playhead, when the file indexed its
+    /// exact position and duration. No change to the index or delivery cursor.
+    pub fn active_text(&self, src: &dyn ByteSource, track: u64, target: i64) -> Option<PacketRef> {
+        if target < 0 || !self.tracks().iter().any(|t| t.id == track && t.kind == TrackKind::Subtitle
+            && matches!(t.codec.as_str(), "S_TEXT/UTF8" | "S_TEXT/ASS" | "S_TEXT/SSA")) {
+            return None;
+        }
+        self.mkv.as_ref()?.active_text(src, track, target).map(mkv_packet)
+    }
+
+    /// Byte interval to check in the transport cache before coalescing a skip.
+    /// This takes no source. A speculative check must never open the tail index,
+    /// change playback position or wait on HTTP.
+    pub fn seek_span(&self, track: u64, start: i64, end: i64) -> Option<(u64, u64)> {
+        if end < start || !self.tracks.iter().any(|t| t.id == track && t.kind == TrackKind::Video) {
+            return None;
+        }
+        if let Some(m) = &self.mkv {
+            return m.cue_span(track, start, end);
+        }
+        let keys = self.video_keys(track, i64::MAX)?;
+        let before = keys.partition_point(|&i| self.packets[i].pts <= start);
+        let after = keys.partition_point(|&i| self.packets[i].pts <= end);
+        let first = self.audio_start(*keys.get(before.checked_sub(1)?)?);
+        let (from, to) = (self.packets[first].offset, self.packets[*keys.get(after)?].offset);
+        (from < to).then_some((from, to))
+    }
+
+    /// Surrounding presentation boundaries for a relative skip. Looking up the predecessor
+    /// at target + 3 s can skip over the closest keyframe on short-GOP material.
+    pub fn skip_cuts(&mut self, src: &dyn ByteSource, track: u64, target: i64) -> (Option<i64>, Option<i64>) {
+        let before = self.key_point(src, track, target).map(|(pts, _)| pts);
+        let after = if let Some(m) = self.mkv.as_ref().filter(|m| m.has_cues()) {
+            m.cue_after(track, target)
+        } else if let Some(keys) = self.video_keys(track, i64::MAX) {
+            let next = keys.partition_point(|&i| self.packets[i].pts <= target);
+            keys.get(next).map(|&i| self.packets[i].pts)
+        } else {
+            self.track_packets(track).filter(|p| p.keyframe && p.presentation && p.pts > target)
+                .map(|p| p.pts).min()
+        };
+        (before, after)
+    }
+
     /// Matroska: jump to the Cue at or before the target and index a short window at the block it names.
     fn mkv_cue_seek(&mut self, src: &dyn ByteSource, track: u64, target: i64) -> Result<Option<usize>, Error> {
         let targets = self.mkv.as_ref().map(|m| m.cue_targets_before(track, target)).unwrap_or_default();
         for (pos, rel) in targets.into_iter().take(8) {
             let m = self.mkv.as_mut().unwrap();
+            // Cues cut short end before the target: it lies in a cluster after the last cue's, found by hopping over the
+            // clusters' headers. Without this a jump to 400 s of a copy whose Cues end at 286 s landed at 286 s.
+            let (pos, rel) = match m.cut_cues_end(track) {
+                Some(last) if target > last => match m.cluster_at_or_before(src, pos, target) {
+                    Ok(p) if p != pos => (p, None),
+                    Ok(_) => (pos, rel),
+                    Err(Error::Source(e)) => return Err(Error::Source(e)),
+                    Err(_) => (pos, rel),
+                },
+                _ => (pos, rel),
+            };
             let (new, (a, b)) = match m.index_at_cue(src, pos, rel) {
                 Ok(n) => n,
                 Err(Error::Source(e)) => return Err(Error::Source(e)),

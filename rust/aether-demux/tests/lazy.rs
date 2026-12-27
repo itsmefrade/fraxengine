@@ -6,6 +6,34 @@ use std::cell::Cell;
 
 const OPEN_BOUND: u64 = 2 << 20;
 
+#[test]
+fn a_short_window_caches_the_available_prefix_and_finishes_a_split_header() {
+    struct Stream<'a>(&'a Cell<usize>);
+    impl ByteSource for Stream<'_> {
+        fn len(&self) -> u64 { 512 }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+            self.0.set(self.0.get() + 1);
+            let take = buf.len().min(32).min(512usize.saturating_sub(offset as usize));
+            for (i, x) in buf[..take].iter_mut().enumerate() { *x = (offset as usize + i) as u8; }
+            Ok(take)
+        }
+    }
+    let reads = Cell::new(0);
+    let source = aether_demux::BufferedSource::new(Stream(&reads), 256);
+    let mut head = [0; 12];
+    assert_eq!(source.read_at(0, &mut head).unwrap(), 12);
+    assert_eq!(source.read_at(16, &mut head).unwrap(), 12);
+    assert_eq!(head, std::array::from_fn(|i| (16 + i) as u8));
+    assert_eq!(reads.get(), 1);
+    let mut packet = [0; 70];
+    assert_eq!(source.read_at(30, &mut packet).unwrap(), packet.len());
+    assert_eq!(packet, std::array::from_fn(|i| (30 + i) as u8));
+    assert_eq!(reads.get(), 4);
+    assert_eq!(source.read_at(509, &mut head).unwrap(), 3);
+    assert_eq!(&head[..3], &[253, 254, 255]);
+    assert_eq!(source.read_at(512, &mut head).unwrap(), 0);
+}
+
 fn lab() -> String {
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-media").to_owned()
 }
@@ -144,7 +172,14 @@ fn fragmented_mp4_is_indexed_one_fragment_at_a_time_and_seeks_through_sidx() {
         let eager = Demuxer::open(&file).unwrap();
         let j = eager.seek(&file, video, target).unwrap();
         assert_eq!(eager.packets()[j].pts, landed.pts, "{name}: same keyframe as the full index");
-        // Playback can continue with index_more after the jump and ends complete with every packet.
+        // End the current playback pass without an implicit whole-file scan.
+        let mut steps = 0;
+        while fresh.advance_playback(&src, 4 << 20).unwrap() {
+            steps += 1;
+            assert!(steps < 10_000);
+        }
+        assert_eq!(fresh.packets()[i..], eager.packets()[j..]);
+        // Explicit indexing still fills the gaps left by the seek.
         let n = fresh.packets().len();
         fresh.index_all(&src).unwrap();
         assert!(fresh.packets().len() > n);

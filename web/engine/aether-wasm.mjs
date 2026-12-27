@@ -188,6 +188,11 @@ export class AetherWasm {
     if (n < 0) this.fail('demux_read', n, DEMUX_ERRORS);
     return this.result();
   }
+  demuxKeyPoint(track, pts) {
+    if (!this.x.aether_demux_key_point) return null;
+    const status = this.x.aether_demux_key_point(BigInt(track), BigInt(pts));
+    return status === 0 ? JSON.parse(this.resultText()) : null;
+  }
   demuxSeek(track, pts) {
     const i = this.x.aether_demux_seek(BigInt(track), BigInt(pts));
     if (i < 0) this.fail('demux_seek', i, DEMUX_ERRORS);

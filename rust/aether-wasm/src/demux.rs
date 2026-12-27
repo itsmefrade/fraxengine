@@ -71,6 +71,15 @@ const HOLE_BYTES: u64 = 256 * 1024;
 const LATE_BYTES: u64 = 8 << 20;
 
 impl Open {
+    fn reset_delivery(&mut self, start: usize, audio_only_before: Option<u64>) {
+        self.cursor = start;
+        self.last = None;
+        self.hole_checked = None;
+        self.delivered.clear();
+        self.floor = self.demuxer.packets().get(start).map_or(0, |p| p.offset);
+        self.audio_only_before = audio_only_before;
+    }
+
     /// Runs `step` (an indexing call that may insert packets anywhere) and puts the cursor on the first
     /// packet not delivered yet: the one it pointed at, a late completion just before the last delivered
     /// packet, or just after `last` when it pointed past the end.
@@ -78,12 +87,18 @@ impl Open {
         let at = self.demuxer.packets().get(self.cursor).map(key);
         let out = step(&mut self.demuxer, &self.source);
         let all = self.demuxer.packets();
+        // A sparse rewind repeatedly inserts one batch before the same
+        // suffix. Storage order is monotone even when PTS and DTS are not.
+        let position = |k: PacketKey| {
+            let start = all.partition_point(|p| p.offset < k.0);
+            all[start..].iter().take_while(|p| p.offset == k.0).position(|p| key(p) == k).map(|i| start + i)
+        };
         let moved = match (at, &self.last) {
-            (Some(k), _) => all.iter().position(|p| key(p) == k).unwrap_or(self.cursor.min(all.len())),
-            (None, Some(l)) => {
-                let k = key(l);
-                all.iter().position(|p| key(p) == k).map_or(all.len(), |i| i + 1)
-            }
+            // Sequential batches append to the index. Verify identity at the
+            // old cursor before searching an entire movie after every refill.
+            (None, Some(l)) if self.cursor > 0 && all.get(self.cursor - 1).map(key) == Some(key(l)) => self.cursor,
+            (Some(k), _) => position(k).unwrap_or(self.cursor.min(all.len())),
+            (None, Some(l)) => position(key(l)).map_or(all.len(), |i| i + 1),
             (None, None) => 0,
         };
         let late = self.last.as_ref().and_then(|l| {
@@ -162,8 +177,8 @@ fn hex(bytes: &[u8]) -> String {
 /// jocComplexity, sampleDescriptions, dolbyVisionEl(hex)|null}]}`; `container` level also has
 /// `fragmented`, `complete` (every packet indexed), `omittedTrackReasons` (strings, Matroska) and
 /// `timelineBreaks` (`[{offset, shiftTicks}]`, MPEG-TS, 90 kHz ticks). `container` is `mp4`, `matroska`,
-/// `mpegts` or `raw` (AC-3 / E-AC-3, FLAC, DTS, TrueHD / MLP, WAV, ADTS: one audio track, timescale = sample rate). Tracks also carry `sourcePid` (TS, or null), `enhancementLayer` and `codecDelayNs`
-/// (or null). `omittedTracks` counts unusable tracks. For MPEG-TS the track list and the breaks grow
+/// `mpegts` or `raw` (AC-3 / E-AC-3, FLAC, DTS, TrueHD / MLP, WAV, ADTS: one audio track, timescale = sample rate). Tracks also carry `sourcePid` (TS, or null), `enhancementLayer`, `codecDelayNs`
+/// (or null) and `scan` (`progressive`, `tff`, `bff`, `interlaced` or null: what the container states). `omittedTracks` counts unusable tracks. For MPEG-TS the track list and the breaks grow
 /// while indexing: compare `aether_demux_revision`. Returns 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn aether_demux_info() -> i32 {
@@ -258,10 +273,11 @@ pub extern "C" fn aether_demux_info() -> i32 {
                 n(t.channels), n(t.sample_rate), n(t.bit_depth), n(t.width), n(t.height), opt(t.default_duration_ns)
             ));
             s.push_str(&format!(
-                ",\"sourcePid\":{},\"enhancementLayer\":{},\"codecDelayNs\":{}}}",
+                ",\"sourcePid\":{},\"enhancementLayer\":{},\"codecDelayNs\":{},\"scan\":{}}}",
                 opt(t.source_pid.map(u64::from)),
                 t.enhancement_layer,
-                opt(t.codec_delay_ns)
+                opt(t.codec_delay_ns),
+                t.scan.map_or("null".to_owned(), |v| format!("\"{}\"", v.as_str()))
             ));
         }
         s.push_str(&format!("],\"complete\":{},\"timelineBreaks\":[", d.is_complete()));
@@ -353,6 +369,16 @@ pub extern "C" fn aether_demux_index_more(max_bytes: u64) -> i32 {
     })
 }
 
+/// Resolve a Matroska cut's duration once the caller has read the first
+/// packets. Nanoseconds, or zero when unknown. Keeps the packet cursor and
+/// the result buffer intact. Files starting at zero require no suffix read.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_demux_settle_duration_ns() -> u64 {
+    OPEN.with_borrow_mut(|o| {
+        o.as_mut().and_then(|o| o.demuxer.settle_duration(&o.source)).unwrap_or(0)
+    })
+}
+
 /// 1 when every packet of the file is indexed, 0 when not, negative without a demuxer.
 #[unsafe(no_mangle)]
 pub extern "C" fn aether_demux_complete() -> i32 {
@@ -363,6 +389,12 @@ pub extern "C" fn aether_demux_complete() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn aether_demux_damaged() -> u32 {
     OPEN.with_borrow(|o| o.as_ref().map_or(0, |o| o.demuxer.damaged_spans() as u32))
+}
+
+/// Matroska: those of them that left a hole in the film (the rest of a cluster or more), 0 otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_demux_lost() -> u32 {
+    OPEN.with_borrow(|o| o.as_ref().map_or(0, |o| o.demuxer.lost_spans() as u32))
 }
 
 /// Changes whenever `aether_demux_info` would report a different track list or timeline breaks
@@ -415,9 +447,7 @@ fn next_packet(with_payload: bool) -> i32 {
         let Some(o) = o else { return no_demuxer() };
         loop {
             if let (Some(last), Some(q)) = (o.last.clone(), o.demuxer.packets().get(o.cursor)) {
-                if !o.demuxer.is_complete()
-                    && q.offset > last.offset.saturating_add(u64::from(last.size) * 2 + HOLE_BYTES)
-                    && o.hole_checked != Some(key(&last))
+                if o.hole_checked != Some(key(&last)) && o.demuxer.crosses_index_gap(&last, q, HOLE_BYTES)
                 {
                     o.hole_checked = Some(key(&last));
                     if let Err(e) = o.reindex(|d, s| d.index_after(s, &last)) {
@@ -442,22 +472,19 @@ fn next_packet(with_payload: bool) -> i32 {
                         continue;
                     }
                 }
-                let mut payload = Vec::new();
-                if with_payload {
-                    if let Err(e) = o.demuxer.read_packet(&o.source, &p, &mut payload) {
-                        set_error(format!("reading packet at offset {} failed: {e}", p.offset));
-                        return -3;
-                    }
-                }
-                let mut rec = p.clone();
-                if with_payload {
-                    rec.size = payload.len() as u32;
-                }
-                with_result(|buf| {
+                let read = with_result(|buf| {
                     buf.clear();
-                    record(&rec, buf);
-                    buf.extend_from_slice(&payload);
+                    record(&p, buf);
+                    if !with_payload { return Ok(()); }
+                    o.demuxer.append_packet(&o.source, &p, buf).map(|()| {
+                        let size = (buf.len() - RECORD_BYTES) as u32;
+                        buf[40..44].copy_from_slice(&size.to_le_bytes());
+                    })
                 });
+                if let Err(e) = read {
+                    set_error(format!("reading packet at offset {} failed: {e}", p.offset));
+                    return -3;
+                }
                 o.cursor += 1;
                 o.mark_delivered(&p);
                 o.last = Some(p);
@@ -466,11 +493,30 @@ fn next_packet(with_payload: bool) -> i32 {
             if o.demuxer.is_complete() {
                 return 0;
             }
-            if let Err(e) = o.reindex(|d, s| d.index_more(s, INDEX_STEP)) {
-                set_error(format!("indexing failed: {e}"));
-                return -2;
+            match o.reindex(|d, s| d.advance_playback(s, INDEX_STEP)) {
+                Ok(true) => {}
+                Ok(false) => return 0,
+                Err(e) => {
+                    set_error(format!("indexing failed: {e}"));
+                    return -2;
+                }
             }
         }
+    })
+}
+
+/// Replay a complete static MP4 from its first stored packet, including
+/// priming audio and edit-list preroll that a seek to PTS zero may skip.
+/// Other containers may have sparse or evolving indices and reopen as before.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_demux_rewind_index() -> i32 {
+    OPEN.with_borrow_mut(|o| {
+        let Some(o) = o else { return no_demuxer() };
+        if o.demuxer.container() != aether_demux::Container::Mp4 || o.demuxer.fragmented() || !o.demuxer.is_complete() {
+            return 0;
+        }
+        o.reset_delivery(0, None);
+        1
     })
 }
 
@@ -485,12 +531,8 @@ pub extern "C" fn aether_demux_seek(track: u64, pts: i64) -> i32 {
             Ok(i) => {
                 // The sound that plays at the keyframe may be stored in front of it (MP4, MOV): delivery starts there.
                 let start = o.demuxer.audio_start(i);
-                o.audio_only_before = if start < i { o.demuxer.packets().get(i).map(|p| p.offset) } else { None };
-                o.cursor = start;
-                o.last = None;
-                o.hole_checked = None;
-                o.delivered.clear();
-                o.floor = o.demuxer.packets().get(start).map_or(0, |p| p.offset);
+                let audio_only_before = if start < i { o.demuxer.packets().get(i).map(|p| p.offset) } else { None };
+                o.reset_delivery(start, audio_only_before);
                 i as i32
             }
             Err(e) => {
@@ -498,6 +540,64 @@ pub extern "C" fn aether_demux_seek(track: u64, pts: i64) -> i32 {
                 -2
             }
         }
+    })
+}
+
+/// Result: JSON `{pts, offset}`, where a jump to `pts` on `track` would start (`Demuxer::key_point`): the keyframe at or
+/// before it and its byte offset, from the Matroska Cues or the keyframes indexed so far. The first call may read
+/// the cue table. The playback cursor does not move. Returns 0, or -1 when nothing is known.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_demux_key_point(track: u64, pts: i64) -> i32 {
+    OPEN.with_borrow_mut(|o| {
+        let Some(o) = o else { return no_demuxer() };
+        match o.demuxer.key_point(&o.source, track, pts) {
+            Some((at, offset)) => {
+                set_result(format!("{{\"pts\":{at},\"offset\":{offset}}}").into_bytes());
+                0
+            }
+            None => -1,
+        }
+    })
+}
+
+/// The text cue covering a seek, if available. The host supplies a read-only
+/// snapshot. Bypass the buffered playback source to keep its pages and position.
+/// The first two little-endian i64 values are PTS and duration in nanoseconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_demux_active_text(track: u64, pts: i64) -> i32 {
+    OPEN.with_borrow(|o| {
+        let Some(o) = o else { return -1 };
+        let src = HostSource { len: o.source.len() };
+        let Some(p) = o.demuxer.active_text(&src, track, pts) else { return -1 };
+        let mut out = Vec::with_capacity(16 + p.size as usize);
+        out.extend_from_slice(&p.pts.to_le_bytes());
+        out.extend_from_slice(&p.duration.to_le_bytes());
+        if o.demuxer.append_packet(&src, &p, &mut out).is_err() || out.len() > 16 + 64 * 1024 { return -1; }
+        set_result(out);
+        0
+    })
+}
+
+/// Cached seek interval for a UI skip. No demuxer mutation or source reads.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_demux_seek_span(track: u64, start: i64, end: i64) -> i32 {
+    OPEN.with_borrow(|o| {
+        let Some(o) = o else { return -1 };
+        let Some((a, b)) = o.demuxer.seek_span(track, start, end) else { return -1 };
+        set_result(format!("[{a},{b}]").into_bytes());
+        0
+    })
+}
+
+/// Both neighbours, in track ticks, without moving the playback cursor.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_demux_skip_cuts(track: u64, pts: i64) -> i32 {
+    OPEN.with_borrow_mut(|o| {
+        let Some(o) = o else { return no_demuxer() };
+        let (before, after) = o.demuxer.skip_cuts(&o.source, track, pts);
+        let cuts: Vec<_> = [before, after].into_iter().flatten().collect();
+        set_result(format!("{cuts:?}").into_bytes());
+        0
     })
 }
 

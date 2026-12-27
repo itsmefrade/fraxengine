@@ -215,6 +215,41 @@ fn lab_m2ts_packet_counts_match_ffprobe() {
 }
 
 #[test]
+fn playback_after_a_seek_flushes_the_last_pes_without_backfilling_the_prefix() {
+    for (media, _) in REAL {
+        let Ok(file) = FileSource::open(format!("{}/{media}", lab())) else { continue };
+        let all = Demuxer::open(&file).unwrap();
+        let video = all.tracks().iter().find(|t| t.kind == TrackKind::Video).unwrap().id;
+        let target = all.packets().iter().skip(all.packets().len() * 3 / 4)
+            .find(|p| p.track == video && p.keyframe).unwrap();
+        let src = Counting::new(&file);
+        let mut d = Demuxer::open_lazy(&src).unwrap();
+        let early = all.packets().iter().skip(all.packets().len() / 3)
+            .find(|p| p.track == video && p.keyframe).unwrap();
+        d.seek_to(&src, video, early.pts).unwrap();
+        d.seek_to(&src, video, target.pts).unwrap();
+        let before = src.bytes.get();
+        let mut steps = 0;
+        while d.advance_playback(&src, 1 << 20).unwrap() {
+            steps += 1;
+            assert!(steps < 1_000);
+        }
+        assert!(src.bytes.get() - before < file.len() / 2, "{media}: read the skipped prefix");
+        for track in all.tracks() {
+            let tail = |p: &PacketRef| (p.offset, p.inner, p.size, p.pts);
+            let last = |d: &Demuxer| d.packets().iter().rev()
+                .find(|p| p.track == track.id && p.offset >= target.offset).map(tail);
+            assert_eq!(last(&d), last(&all), "{media}, track {}", track.id);
+        }
+        assert!(!d.advance_playback(&src, 1 << 20).unwrap());
+        let back = d.seek_to(&src, video, early.pts).unwrap();
+        assert_eq!(d.packets()[back].pts, early.pts);
+        d.index_all(&src).unwrap();
+        assert!(d.is_complete());
+    }
+}
+
+#[test]
 fn lab_m2ts_lazy_seek_matches_full_index_and_ffprobe_packets() {
     let mut bad = Vec::new();
     for (media, base) in REAL {

@@ -8,8 +8,14 @@ pub trait ByteSource {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Reads up to `buf.len()` bytes at `offset`. Returns fewer only at end of source.
+    /// Reads up to `buf.len()` bytes at `offset`. A stream may return the
+    /// resident prefix. Only zero denotes EOF. Use read_exact_at for a record.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, String>;
+    /// A live playback walk may yield complete packets before refilling this
+    /// reader. Direct sources and full-file indexing keep their usual budget.
+    fn needs_refill(&self, _offset: u64, _count: usize) -> bool {
+        false
+    }
 }
 
 pub fn read_exact_at(src: &dyn ByteSource, offset: u64, buf: &mut [u8]) -> Result<(), crate::Error> {
@@ -87,6 +93,10 @@ impl<S: ByteSource> ByteSource for BufferedSource<S> {
     fn len(&self) -> u64 {
         self.inner.len()
     }
+    fn needs_refill(&self, offset: u64, count: usize) -> bool {
+        let cache = self.cache.borrow();
+        offset < cache.0 || offset.saturating_add(count as u64) > cache.0 + cache.1.len() as u64
+    }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
         if buf.len() >= self.window {
             return self.inner.read_at(offset, buf);
@@ -95,9 +105,13 @@ impl<S: ByteSource> ByteSource for BufferedSource<S> {
         let hit = offset >= cache.0 && offset + buf.len() as u64 <= cache.0 + cache.1.len() as u64;
         if !hit {
             let want = (self.window as u64).min(self.inner.len().saturating_sub(offset)) as usize;
-            let mut fresh = vec![0; want];
+            // The caller needs this record, not the entire read-ahead window.
+            // Cache every extra byte the source returned, without forcing
+            // another round trip for data no parser has asked for yet.
+            let mut fresh = std::mem::take(&mut cache.1);
+            fresh.resize(want, 0);
             let mut got = 0;
-            while got < want {
+            while got < want.min(buf.len()) {
                 let n = self.inner.read_at(offset + got as u64, &mut fresh[got..])?;
                 if n == 0 {
                     break;

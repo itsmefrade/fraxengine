@@ -336,6 +336,12 @@ fn check_audio_start(label: &str, d: &Demuxer) -> usize {
             let key = &d.packets()[i];
             let start = d.audio_start(i);
             assert!(start <= i, "{label}: start after the keyframe");
+            if key.presentation {
+                if let Some((from, to)) = d.seek_span(v.id, key.pts, key.pts) {
+                    assert!(from <= d.packets()[start].offset && key.offset < to,
+                            "{label}: seek span must retain the audio lead and its keyframe");
+                }
+            }
             if start < i {
                 moved += 1;
                 assert!(audio.contains(&d.packets()[start].track), "{label}: moved to a packet that is not audio");

@@ -2,6 +2,8 @@
 //! `ByteSource` and touches block payloads only when lacing needs them, so an
 //! index over a remote file costs about two small reads per block.
 
+mod duration;
+
 use super::{
     Error, ElementHeader, MAX_ELEMENT_HEADER_BYTES, element, element_header, lace_sizes, timestamp_scale,
     tracks_lenient, uint, vint,
@@ -65,6 +67,25 @@ struct Layout {
     scale: u64,
     /// (track number, default duration ns)
     defaults: Vec<(u64, Option<u64>)>,
+    /// Raw Dolby tracks without DefaultDuration (track number, enhanced).
+    dolby: Vec<(u64, bool)>,
+}
+
+impl Layout {
+    // The normal block prefix already contains the syncframe header. Only a
+    // single complete independent frame can time itself without a lookahead.
+    fn syncframe_duration(&self, track: u64, prefix: &[u8], size: u64) -> Option<u64> {
+        let &(_, enhanced) = self.dolby.iter().find(|&&(id, _)| id == track)?;
+        let h = crate::ts::frame::ac3_header(prefix)?;
+        if h.eac3 != enhanced || h.size as u64 != size || h.size < 8
+            || (enhanced && (h.strmtyp != 0 || prefix[2] & 0x38 != 0))
+            || (!enhanced && prefix[5] >> 3 > 8)
+        {
+            return None;
+        }
+        let rate = u64::from(h.rate);
+        Some((u64::from(h.samples) * 1_000_000_000 + rate / 2) / rate)
+    }
 }
 
 /// One step that turns a stored block into the codec payload.
@@ -101,6 +122,7 @@ struct Cue {
     time_ns: i64,
     track: u64,
     cluster: u64,
+    duration_ns: Option<u64>,
     /// CueRelativePosition: offset of the block from the first byte after the cluster header.
     rel: Option<u64>,
 }
@@ -133,9 +155,14 @@ pub(crate) struct MkvLazy {
     pub steps: HashMap<u64, Vec<Step>>,
     pub omitted: Vec<String>,
     pub duration_ns: Option<u64>,
+    duration_checked: bool,
     cues: Vec<Cue>,
     /// Absolute position of a Cues element that has not been read yet (it sits behind the clusters).
     cues_pending: Option<u64>,
+    /// A truncated Cues element only lists complete entries before the cut.
+    /// A target beyond the last entry may be in a later cluster than the one
+    /// named by that cue.
+    cues_cut: bool,
     seg_start: u64,
     /// First level 1 element after the metadata (where the walk starts).
     origin: u64,
@@ -149,6 +176,9 @@ pub(crate) struct MkvLazy {
     /// Places where data was skipped: a cluster that could not be read to its end (corrupt or cut short) or a
     /// single block inside one.
     pub damaged: usize,
+    /// Those of them that cost more than one block: the rest of a cluster, or everything up to the next cue. A film
+    /// with such a place has a hole in it; one with an odd audio block does not.
+    pub lost: usize,
 }
 
 impl MkvLazy {
@@ -212,13 +242,20 @@ impl MkvLazy {
         if tracks.is_empty() {
             return Err(DemuxError::Format("no usable track"));
         }
-        for c in &mut cues {
-            c.cluster += seg_start;
-        }
+        absolute_cues(&mut cues, seg_start, pos..seg_end);
         // Cues behind the clusters are only needed by a seek. Reading them here made the first frame of a remote
         // file wait for a second request to the end of the file (measured 280 ms of 930 ms at 75 ms to the first byte).
-        let cues_pending = if cues.is_empty() { cues_at.map(|rel| seg_start + rel) } else { None };
-        let layout = Layout { scale, defaults: tracks.iter().map(|t| (t.id, t.default_duration_ns)).collect() };
+        let cues_pending = if cues.is_empty() {
+            cues_at.and_then(|rel| seg_start.checked_add(rel)).filter(|&at| at < seg_end)
+        } else { None };
+        let layout = Layout {
+            scale,
+            defaults: tracks.iter().map(|t| (t.id, t.default_duration_ns)).collect(),
+            dolby: tracks.iter()
+                .filter(|t| t.default_duration_ns.is_none() && !steps.contains_key(&t.id))
+                .filter(|t| matches!(t.codec.as_str(), "A_EAC3" | "A_AC3"))
+                .map(|t| (t.id, t.codec == "A_EAC3")).collect(),
+        };
         Ok(Self {
             seg_end,
             tracks,
@@ -226,8 +263,10 @@ impl MkvLazy {
             steps,
             omitted,
             duration_ns: duration_ticks.map(|d| (d * scale as f64) as u64),
+            duration_checked: false,
             cues,
             cues_pending,
+            cues_cut: false,
             seg_start,
             origin: pos,
             next: pos,
@@ -235,6 +274,7 @@ impl MkvLazy {
             done: Vec::new(),
             complete: false,
             damaged: 0,
+            lost: 0,
         })
     }
 
@@ -252,10 +292,15 @@ impl MkvLazy {
         self.done_end(self.origin)
     }
 
+    pub fn crosses_gap(&self, previous: u64, next: u64) -> bool {
+        self.done.len() > 1 && self.done_end(previous).is_some_and(|end| next >= end)
+    }
+
     /// Reads the Cues the SeekHead pointed at, once, when the first seek asks for them. A source error is
     /// returned so the caller can retry; anything else leaves the file without Cues (sequential seek).
     pub fn ensure_cues(&mut self, src: &dyn ByteSource) -> Result<(), DemuxError> {
         let Some(at) = self.cues_pending else { return Ok(()) };
+        let mut cut = false;
         let read = (|| -> Result<Vec<Cue>, DemuxError> {
             let h = header_at(src, at, self.seg_end)?;
             if h.id != ID_CUES {
@@ -263,16 +308,16 @@ impl MkvLazy {
             }
             let start = at + h.header_bytes as u64;
             let end = h.payload_bytes.map_or(self.seg_end, |n| (start + n).min(self.seg_end));
+            cut = h.payload_bytes.is_some_and(|n| start + n > src.len());
             Ok(parse_cues(&read_payload(src, start, end, 32 << 20)?, self.layout.scale))
         })();
         match read {
             Err(DemuxError::Source(e)) => return Err(DemuxError::Source(e)),
             Err(_) => {}
             Ok(mut cues) => {
-                for c in &mut cues {
-                    c.cluster += self.seg_start;
-                }
+                absolute_cues(&mut cues, self.seg_start, self.origin..self.seg_end);
                 self.cues = cues;
+                self.cues_cut = cut;
             }
         }
         self.cues_pending = None;
@@ -321,16 +366,29 @@ impl MkvLazy {
         }
     }
 
+    fn can_yield_on_refill(&self) -> bool {
+        // Preserve the original batch boundaries for tracks whose timing is
+        // inferred from adjacent samples (notably PGS and undated audio).
+        self.tracks.iter().all(|t| {
+            t.default_duration_ns.is_some() || matches!(t.codec.as_str(), "S_TEXT/UTF8" | "S_TEXT/ASS" | "S_TEXT/SSA")
+                || self.layout.dolby.iter().any(|&(id, _)| id == t.id)
+        })
+    }
+
     /// Follows the file for about `max_bytes`, indexing what it passes (block headers only).
-    pub fn index_more(&mut self, src: &dyn ByteSource, max_bytes: u64) -> Result<Vec<MkvPacket>, DemuxError> {
+    pub fn index_step(&mut self, src: &dyn ByteSource, max_bytes: u64, goal: crate::IndexGoal) -> Result<(Vec<MkvPacket>, bool), DemuxError> {
         let mut out = Vec::new();
         let mut spent = 0u64;
+        let yield_on_refill = goal == crate::IndexGoal::Playback && self.can_yield_on_refill();
         while !self.complete && spent < max_bytes {
             if let Some(e) = self.done_end(self.next) {
                 self.next = e;
                 continue;
             }
             if self.next + 2 > self.seg_end {
+                if goal == crate::IndexGoal::Playback {
+                    break;
+                }
                 match self.first_gap() {
                     Some(g) => self.next = g,
                     None => self.complete = true,
@@ -339,31 +397,49 @@ impl MkvLazy {
             }
             let from = self.next;
             let stop_at = self.next_done_start(from);
-            let reached = self.walk(src, from, stop_at, max_bytes - spent, &mut out)?;
+            let reached = self.walk(src, from, stop_at, max_bytes - spent, &mut out, yield_on_refill)?;
             self.add_done(from, reached);
             self.next = reached;
             spent += reached.saturating_sub(from);
             if out.len() > MAX_PACKETS {
                 return Err(DemuxError::Limit("packet count"));
             }
+            if yield_on_refill && reached < stop_at && !out.is_empty() {
+                break;
+            }
         }
-        Ok(self.finish_batch(out))
+        Ok((self.finish_batch(out), self.next + 2 > self.seg_end))
     }
 
     /// Walks element headers from `from` (an element boundary) until `stop_at`, the end of the
     /// segment or about `budget` bytes. Returns the position reached, also an element boundary.
     /// A block that cannot be taken is skipped; damage to the element framing inside a cluster keeps what was
     /// read before it and skips the rest of the cluster.
-    fn walk(&mut self, src: &dyn ByteSource, from: u64, stop_at: u64, budget: u64, out: &mut Vec<MkvPacket>) -> Result<u64, DemuxError> {
+    fn walk(&mut self, src: &dyn ByteSource, from: u64, stop_at: u64, budget: u64, out: &mut Vec<MkvPacket>, yield_on_refill: bool) -> Result<u64, DemuxError> {
         let mut pos = from;
         while pos < stop_at && pos + 2 <= self.seg_end && pos - from < budget {
+            // A header plus the block prefix can trigger a blocking network
+            // refill. Only deliver blocks with known durations. Missing
+            // durations, including laces and bitmap cues, need look-ahead.
+            if yield_on_refill && !out.is_empty() && src.needs_refill(pos, MAX_ELEMENT_HEADER_BYTES + 16)
+                && out.iter().all(|p| p.duration_ns.is_some())
+            {
+                break;
+            }
             let ctx = self.clusters.range(..=pos).next_back().map(|(&k, &c)| (k, c)).filter(|(_, c)| pos >= c.body && pos < c.end);
             let Some((cstart, c)) = ctx else {
                 let h = match header_at(src, pos, self.seg_end) {
                     Ok(h) => h,
                     Err(e @ DemuxError::Source(_)) => return Err(e),
-                    // Cut inside an element header.
-                    Err(_) => return Ok(self.seg_end),
+                    // Cut inside an element header, or a stretch with nothing readable in it.
+                    Err(_) => {
+                        self.ensure_cues(src)?;
+                        let Some(next) = self.cued_cluster_after(pos) else { return Ok(self.seg_end) };
+                        self.damaged += 1;
+                        self.lost += 1;
+                        pos = next;
+                        continue;
+                    }
                 };
                 let start = pos + h.header_bytes as u64;
                 let end = h.payload_bytes.map_or(self.seg_end, |n| (start + n).min(self.seg_end));
@@ -374,6 +450,7 @@ impl MkvLazy {
                             Err(e @ DemuxError::Source(_)) => return Err(e),
                             Err(_) => {
                                 self.damaged += 1;
+                                self.lost += 1;
                                 pos = end;
                                 continue;
                             }
@@ -394,6 +471,7 @@ impl MkvLazy {
                 Err(e @ DemuxError::Source(_)) => return Err(e),
                 Err(_) => {
                     self.damaged += 1;
+                    self.lost += 1;
                     pos = c.end;
                     continue;
                 }
@@ -410,6 +488,7 @@ impl MkvLazy {
                 Some(e) => e,
                 None => {
                     self.damaged += 1;
+                    self.lost += 1;
                     pos = c.end;
                     continue;
                 }
@@ -430,6 +509,13 @@ impl MkvLazy {
             pos = body_end;
         }
         Ok(pos.min(self.seg_end.max(from)))
+    }
+
+    /// The next cluster the Cues name past `pos`. A stretch of the file that came as zeros (a Usenet copy missing
+    /// articles) can take the header of a cluster with it, and then nothing before the next cue says where the film
+    /// goes on: without this the rest of the film was given up and the last picture stood still to the end.
+    fn cued_cluster_after(&self, pos: u64) -> Option<u64> {
+        self.cues.iter().map(|c| c.cluster).filter(|&at| at > pos && at < self.seg_end).min()
     }
 
     fn element_in_cluster(&self, src: &dyn ByteSource, h: &ElementHeader, body: u64, body_end: u64, ts: i128, out: &mut Vec<MkvPacket>) -> Result<(), DemuxError> {
@@ -462,6 +548,11 @@ impl MkvLazy {
 
     /// Reads the Timestamp of the cluster at `at` (its first children) and remembers the cluster.
     fn register_cluster(&mut self, src: &dyn ByteSource, at: u64, body: u64, end: u64, unknown: bool) -> Result<(), DemuxError> {
+        self.clusters.insert(at, Self::read_cluster(src, body, end, unknown)?);
+        Ok(())
+    }
+
+    fn read_cluster(src: &dyn ByteSource, body: u64, end: u64, unknown: bool) -> Result<ClusterInfo, DemuxError> {
         let mut pos = body;
         for _ in 0..32 {
             if pos + 2 > end {
@@ -479,14 +570,49 @@ impl MkvLazy {
             match h.id {
                 0xe7 => {
                     let ts = i128::from(uint(&read_payload(src, b, e, 8)?)?);
-                    self.clusters.insert(at, ClusterInfo { body, end, unknown, ts });
-                    return Ok(());
+                    return Ok(ClusterInfo { body, end, unknown, ts });
                 }
                 0xa3 | 0xa0 => break,
                 _ => pos = e,
             }
         }
         Err(Error::InvalidTimestamp.into())
+    }
+
+    /// Recover a line that started before a video seek. This never registers
+    /// a cluster, walks video packets or moves the sequential indexing frontier.
+    pub fn active_text(&self, src: &dyn ByteSource, track: u64, target: i64) -> Option<MkvPacket> {
+        let before = self.cues.partition_point(|c| c.time_ns <= target);
+        let cue = self.cues[..before].iter().rev().find(|c| {
+            c.track == track && c.rel.is_some()
+                && c.duration_ns.is_some_and(|d| d > target.abs_diff(c.time_ns) && d <= i64::MAX as u64)
+        })?;
+        let cluster = match self.clusters.get(&cue.cluster) {
+            Some(c) => *c,
+            None => {
+                let h = header_at(src, cue.cluster, self.seg_end).ok()?;
+                if h.id != ID_CLUSTER { return None; }
+                let body = cue.cluster.checked_add(h.header_bytes as u64)?;
+                let end = h.payload_bytes.map_or(self.seg_end, |n| body.saturating_add(n).min(self.seg_end));
+                Self::read_cluster(src, body, end, h.payload_bytes.is_none()).ok()?
+            }
+        };
+        let at = cluster.body.checked_add(cue.rel?)?;
+        if at >= cluster.end { return None; }
+        let h = header_at(src, at, cluster.end).ok()?;
+        let body = at.checked_add(h.header_bytes as u64)?;
+        let size = h.payload_bytes?;
+        let end = body.checked_add(size)?;
+        if !matches!(h.id, 0xa0 | 0xa3) || size > 64 * 1024 || end > cluster.end { return None; }
+        let mut packets = Vec::new();
+        self.element_in_cluster(src, &h, body, end, cluster.ts, &mut packets).ok()?;
+        let [mut p] = <[MkvPacket; 1]>::try_from(packets).ok()?;
+        if p.track != track || p.pts_ns != cue.time_ns || p.size == 0
+            || (p.duration_ns.is_some() && p.duration_ns != cue.duration_ns) {
+            return None;
+        }
+        p.duration_ns = cue.duration_ns;
+        Some(p)
     }
 
     fn finish_batch(&self, mut out: Vec<MkvPacket>) -> Vec<MkvPacket> {
@@ -511,7 +637,7 @@ impl MkvLazy {
         let mut start = c.body;
         if let Some(r) = rel {
             let at = c.body.saturating_add(r);
-            if at + 2 <= c.end {
+            if at <= c.end.saturating_sub(2) {
                 // Only a block element is a valid landing place; anything else means a stale Cue.
                 if let Ok(h) = header_at(src, at, c.end) {
                     if matches!(h.id, 0xa3 | 0xa0) {
@@ -525,7 +651,7 @@ impl MkvLazy {
         }
         let mut out = Vec::new();
         let stop_at = self.next_done_start(start);
-        let reached = self.walk(src, start, stop_at, CUE_WINDOW, &mut out)?;
+        let reached = self.walk(src, start, stop_at, CUE_WINDOW, &mut out, false)?;
         self.add_done(start, reached);
         if start >= self.next {
             // Jump ahead: playback continues after this window; the skipped span is indexed last.
@@ -543,25 +669,107 @@ impl MkvLazy {
         }
         let mut out = Vec::new();
         let stop_at = self.next_done_start(from);
-        let reached = self.walk(src, from, stop_at, AFTER_WINDOW, &mut out)?;
+        // A sparse rewind must release timed packets just as promptly as
+        // sequential playback. crosses_gap checks the exact remaining hole.
+        let reached = self.walk(src, from, stop_at, AFTER_WINDOW, &mut out, self.can_yield_on_refill())?;
         self.add_done(from, reached);
         Ok(self.finish_batch(out))
     }
 
     /// Cue targets, nearest first: entries at or before `time_ns` for `track` (or any track when it
     /// has none), as (cluster position, CueRelativePosition), then earlier ones.
-    pub fn cue_targets_before(&self, track: u64, time_ns: i64) -> Vec<(u64, Option<u64>)> {
-        let mut v: Vec<&Cue> = self.cues.iter().filter(|c| c.track == track && c.time_ns <= time_ns).collect();
-        if v.is_empty() {
-            v = self.cues.iter().filter(|c| c.time_ns <= time_ns).collect();
+    /// The latest Cue at or before `time_ns` on `track` (any track when it has none): its time and the absolute offset of
+    /// its cluster. A skip's target is fetched from there while its button is offered, and a skip lands on its time.
+    pub fn cue_before(&self, track: u64, time_ns: i64) -> Option<(i64, u64)> {
+        let prefix = &self.cues[..self.cues.partition_point(|c| c.time_ns <= time_ns)];
+        prefix.iter().rev().find(|c| c.track == track).or_else(|| prefix.last()).map(|c| (c.time_ns, c.cluster))
+    }
+
+    /// First later cue on the requested track. Do not snap to a subtitle or audio boundary.
+    pub fn cue_after(&self, track: u64, time_ns: i64) -> Option<i64> {
+        let start = self.cues.partition_point(|c| c.time_ns <= time_ns);
+        self.cues[start..].iter().find(|c| c.track == track).map(|c| c.time_ns)
+    }
+
+    /// The whole clusters for a relative seek, using only Cues already in memory.
+    /// Some files put several keyframes in one cluster. Its end must be distinct.
+    pub fn cue_span(&self, track: u64, start: i64, end: i64) -> Option<(u64, u64)> {
+        let before = self.cues.partition_point(|c| c.time_ns <= start);
+        let first = self.cues[..before].iter().rev().find(|c| c.track == track)?;
+        let after = self.cues.partition_point(|c| c.time_ns <= end);
+        let next = self.cues[after..].iter().find(|c| c.track == track && c.cluster > first.cluster)?;
+        Some((first.cluster, next.cluster))
+    }
+
+    /// With Cues cut short, the time of the last one (on `track`, or any track when it has none): a target after it lies
+    /// somewhere past that cue's cluster. `None` for whole Cues.
+    pub fn cut_cues_end(&self, track: u64) -> Option<i64> {
+        if !self.cues_cut {
+            return None;
         }
-        v.sort_by_key(|c| std::cmp::Reverse(c.time_ns));
-        let mut seen: Vec<(u64, Option<u64>)> = Vec::new();
-        for c in v.into_iter().take(64) {
-            let t = (c.cluster, c.rel);
-            if !seen.contains(&t) {
-                seen.push(t);
+        let on_track = self.cues.iter().filter(|c| c.track == track).map(|c| c.time_ns).max();
+        on_track.or_else(|| self.cues.iter().map(|c| c.time_ns).max())
+    }
+
+    /// From the cluster at `from`, hops cluster to cluster by their headers alone (a few bytes each, the blocks between
+    /// are skipped) and returns the position of the last one that begins at or before `time_ns`. For a target past Cues
+    /// cut short: the cluster that holds it, without reading the film in between.
+    pub fn cluster_at_or_before(&mut self, src: &dyn ByteSource, from: u64, time_ns: i64) -> Result<u64, DemuxError> {
+        let (mut pos, mut found) = (from, from);
+        let scale = i128::from(self.layout.scale as i64);
+        while pos + 2 <= self.seg_end {
+            if !self.clusters.contains_key(&pos) {
+                let h = match header_at(src, pos, self.seg_end) {
+                    Ok(h) => h,
+                    Err(e @ DemuxError::Source(_)) => return Err(e),
+                    Err(_) => break,
+                };
+                let body = pos + h.header_bytes as u64;
+                let end = h.payload_bytes.map_or(self.seg_end, |n| (body + n).min(self.seg_end));
+                if h.id != ID_CLUSTER {
+                    if h.payload_bytes.is_none() {
+                        break;
+                    }
+                    pos = end;
+                    continue;
+                }
+                match self.register_cluster(src, pos, body, end, h.payload_bytes.is_none()) {
+                    Ok(()) => {}
+                    Err(e @ DemuxError::Source(_)) => return Err(e),
+                    Err(_) => break,
+                }
             }
+            let c = self.clusters[&pos];
+            if c.ts * scale > i128::from(time_ns) {
+                break;
+            }
+            found = pos;
+            // An unknown-size cluster ends where the walk finds the next level 1 element: nothing to hop over.
+            if c.unknown {
+                break;
+            }
+            pos = c.end;
+        }
+        Ok(found)
+    }
+
+    pub fn cue_targets_before(&self, track: u64, time_ns: i64) -> Vec<(u64, Option<u64>)> {
+        let mut prefix = &self.cues[..self.cues.partition_point(|c| c.time_ns <= time_ns)];
+        let any_track = !prefix.iter().rev().any(|c| c.track == track);
+        let mut seen = Vec::new();
+        let mut remaining = 64;
+        // Newest group first, original order within a timestamp, as in the old stable sort.
+        while let Some(last) = prefix.last() {
+            let mut start = prefix.len() - 1;
+            while start > 0 && prefix[start - 1].time_ns == last.time_ns { start -= 1; }
+            for c in &prefix[start..] {
+                if !any_track && c.track != track { continue; }
+                let t = (c.cluster, c.rel);
+                if !seen.contains(&t) { seen.push(t); }
+                remaining -= 1;
+                if remaining == 0 { return seen; }
+            }
+            prefix = &prefix[..start];
         }
         seen
     }
@@ -650,6 +858,15 @@ fn seek_position(seekhead: &[u8], wanted: u32) -> Option<u64> {
     None
 }
 
+// A single bad Cue must not wrap into the header or discard its neighbours.
+fn absolute_cues(cues: &mut Vec<Cue>, start: u64, data: std::ops::Range<u64>) {
+    cues.retain_mut(|c| {
+        let Some(at) = start.checked_add(c.cluster).filter(|at| data.contains(at)) else { return false };
+        c.cluster = at;
+        true
+    });
+}
+
 fn parse_cues(data: &[u8], scale: u64) -> Vec<Cue> {
     let mut out = Vec::new();
     let mut view = data;
@@ -659,13 +876,13 @@ fn parse_cues(data: &[u8], scale: u64) -> Vec<Cue> {
             continue;
         }
         let mut time = None;
-        let mut positions: Vec<(u64, u64, Option<u64>)> = Vec::new();
+        let mut positions = Vec::new();
         while !point.is_empty() {
             let Ok((id, bytes)) = element(&mut point) else { break };
             match id {
                 0xb3 => time = uint(bytes).ok(),
                 0xb7 => {
-                    let (mut track, mut cluster, mut rel) = (None, None, None);
+                    let (mut track, mut cluster, mut rel, mut duration_ns) = (None, None, None, None);
                     let mut b = bytes;
                     while !b.is_empty() {
                         let Ok((id, v)) = element(&mut b) else { break };
@@ -673,11 +890,12 @@ fn parse_cues(data: &[u8], scale: u64) -> Vec<Cue> {
                             0xf7 => track = uint(v).ok(),
                             0xf1 => cluster = uint(v).ok(),
                             0xf0 => rel = uint(v).ok(),
+                            0xb2 => duration_ns = uint(v).ok().and_then(|ticks| ticks.checked_mul(scale)),
                             _ => {}
                         }
                     }
                     if let (Some(t), Some(c)) = (track, cluster) {
-                        positions.push((t, c, rel));
+                        positions.push((t, c, rel, duration_ns));
                     }
                 }
                 _ => {}
@@ -685,11 +903,13 @@ fn parse_cues(data: &[u8], scale: u64) -> Vec<Cue> {
         }
         if let Some(t) = time {
             let Some(time_ns) = t.checked_mul(scale).and_then(|v| i64::try_from(v).ok()) else { continue };
-            for (track, cluster, rel) in positions {
-                out.push(Cue { time_ns, track, cluster, rel });
+            for (track, cluster, rel, duration_ns) in positions {
+                out.push(Cue { time_ns, track, cluster, rel, duration_ns });
             }
         }
     }
+    // Stable for equal timestamps, including interleaved tracks and duplicate cues.
+    out.sort_by_key(|c| c.time_ns);
     out
 }
 
@@ -697,8 +917,9 @@ pub fn scan(src: &dyn ByteSource) -> Result<MkvScan, DemuxError> {
     let mut lazy = MkvLazy::open(src)?;
     let mut packets = Vec::new();
     while !lazy.complete {
-        packets.extend(lazy.index_more(src, u64::MAX / 2)?);
+        packets.extend(lazy.index_step(src, u64::MAX / 2, crate::IndexGoal::All)?.0);
     }
+    lazy.settle_duration(src, packets.iter().map(|p| (p.track, p.pts_ns, p.offset)));
     Ok(MkvScan { tracks: lazy.tracks, packets, duration_ns: lazy.duration_ns })
 }
 
@@ -736,7 +957,8 @@ fn block(
         out.push(MkvPacket {
             track,
             pts_ns: ts,
-            duration_ns: block_duration.map(|d| d.saturating_mul(layout.scale)).or(default),
+            duration_ns: block_duration.map(|d| d.saturating_mul(layout.scale)).or(default)
+                .or_else(|| layout.syncframe_duration(track, &head[flags_at + 1..n], end - data_start)),
             keyframe,
             offset: data_start,
             size: u32::try_from(end - data_start).map_err(|_| DemuxError::Limit("block size"))?,

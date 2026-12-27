@@ -13,6 +13,8 @@ pub(super) enum Kind {
     TrueHd,
     Dts,
     Aac,
+    /// MPEG-1/2 audio, Layer I, II or III (DVB broadcasts carry Layer II).
+    Mpa,
     /// One PES is one packet (PGS, HDMV LPCM, text subtitles).
     Plain,
 }
@@ -79,6 +81,7 @@ impl Framer {
             Kind::TrueHd => self.truehd_next(buf, flush),
             Kind::Dts => dts_next(buf, flush),
             Kind::Aac => aac_next(buf, flush),
+            Kind::Mpa => mpa_next(buf, flush),
             Kind::Plain => (!buf.is_empty()).then(|| Frame { skip: 0, len: buf.len(), key: true, ticks: None }),
         }
     }
@@ -603,6 +606,63 @@ fn aac_next(buf: &[u8], _flush: bool) -> Option<Frame> {
     None
 }
 
+/// MPEG audio frame header: `(bytes, sample rate, channels, samples, layer)`. Free format (no bit rate) is not taken.
+pub(super) fn mpa_header(b: &[u8]) -> Option<(usize, u32, u32, u32, u8)> {
+    if b.len() < 4 || b[0] != 0xff || b[1] & 0xe0 != 0xe0 {
+        return None;
+    }
+    let version = (b[1] >> 3) & 3; // 3 MPEG-1, 2 MPEG-2, 0 MPEG-2.5
+    let layer = match (b[1] >> 1) & 3 {
+        3 => 1u8,
+        2 => 2,
+        1 => 3,
+        _ => return None,
+    };
+    let bri = usize::from(b[2] >> 4);
+    let sri = usize::from((b[2] >> 2) & 3);
+    if version == 1 || bri == 0 || bri == 15 || sri == 3 {
+        return None;
+    }
+    const V1: [[u32; 15]; 3] = [
+        [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+        [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+        [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    ];
+    const V2: [[u32; 15]; 2] = [
+        [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+        [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    ];
+    let kbps = if version == 3 { V1[usize::from(layer - 1)][bri] } else { V2[usize::from(layer > 1)][bri] };
+    let rate = [44_100u32, 48_000, 32_000][sri] >> match version {
+        3 => 0,
+        2 => 1,
+        _ => 2,
+    };
+    let pad = u32::from((b[2] >> 1) & 1);
+    let (len, samples) = match layer {
+        1 => ((12 * kbps * 1000 / rate + pad) * 4, 384),
+        2 => (144 * kbps * 1000 / rate + pad, 1152),
+        _ if version == 3 => (144 * kbps * 1000 / rate + pad, 1152),
+        _ => (72 * kbps * 1000 / rate + pad, 576),
+    };
+    let channels = if b[3] >> 6 == 3 { 1 } else { 2 };
+    Some((len as usize, rate, channels, samples, layer))
+}
+
+fn mpa_next(buf: &[u8], _flush: bool) -> Option<Frame> {
+    let mut i = 0;
+    while i + 4 <= buf.len() {
+        if let Some((len, rate, _, samples, _)) = mpa_header(&buf[i..]) {
+            if i + len > buf.len() {
+                return None;
+            }
+            return Some(Frame { skip: i, len, key: true, ticks: ticks(samples, rate) });
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +671,22 @@ mod tests {
         let mut v = vec![0, 0, 0, 1, t];
         v.extend(body);
         v
+    }
+
+    #[test]
+    fn mpeg_audio_headers() {
+        // MPEG-1 Layer II, 192 kbit/s, 48 kHz, stereo: 576 bytes, 1152 samples (ffmpeg's mp2 encoder writes ff fd a4 04)
+        assert_eq!(mpa_header(&[0xff, 0xfd, 0xa4, 0x04]), Some((576, 48_000, 2, 1152, 2)));
+        // MPEG-1 Layer III, 128 kbit/s, 44.1 kHz, padded, mono
+        assert_eq!(mpa_header(&[0xff, 0xfb, 0x92, 0xc0]), Some((418, 44_100, 1, 1152, 3)));
+        // MPEG-1 Layer I, 384 kbit/s, 48 kHz
+        assert_eq!(mpa_header(&[0xff, 0xff, 0xc4, 0x00]), Some((384, 48_000, 2, 384, 1)));
+        assert_eq!(mpa_header(&[0xff, 0xfd, 0x04, 0x04]), None, "free format");
+        let mut es = vec![0u8; 3];
+        es.extend([0xff, 0xfd, 0xa4, 0x04]);
+        es.resize(3 + 576, 0);
+        let f = Framer::new(Kind::Mpa).next(&es, false).unwrap();
+        assert_eq!((f.skip, f.len, f.ticks), (3, 576, Some(2160)));
     }
 
     #[test]

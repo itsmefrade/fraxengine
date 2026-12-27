@@ -457,6 +457,7 @@ fn parse_trak(
         codec_private: Vec::new(),
         dolby_vision: None,
         color: None,
+        scan: None,
         timescale,
         language,
         name,
@@ -742,7 +743,7 @@ impl Mp4Lazy {
     }
 
     /// Follows the file for about `max_bytes`, parsing the `moof` boxes it passes.
-    pub fn index_more(&mut self, src: &dyn ByteSource, max_bytes: u64) -> R<Vec<PacketRef>> {
+    pub fn index_step(&mut self, src: &dyn ByteSource, max_bytes: u64, goal: crate::IndexGoal) -> R<(Vec<PacketRef>, bool)> {
         let len = src.len();
         let mut out = Vec::new();
         let mut spent = 0u64;
@@ -755,6 +756,9 @@ impl Mp4Lazy {
             let top = match next_top(src, self.next, false) {
                 Ok(Some(t)) => t,
                 _ => {
+                    if goal == crate::IndexGoal::Playback && self.low_gap.is_some() {
+                        return Ok((self.finish_batch(out), true));
+                    }
                     match self.low_gap.take() {
                         Some(g) => self.next = g,
                         None => self.complete = true,
@@ -788,7 +792,7 @@ impl Mp4Lazy {
             }
             self.next = top.end;
         }
-        Ok(self.finish_batch(out))
+        Ok((self.finish_batch(out), self.complete))
     }
 
     fn parse_fragment(&mut self, src: &dyn ByteSource, top: &Top, len: u64, out: &mut Vec<PacketRef>) -> R<()> {
@@ -860,7 +864,7 @@ impl Mp4Lazy {
 pub(crate) fn read(src: &dyn ByteSource) -> R<Mp4> {
     let (mut lazy, mut packets) = Mp4Lazy::open(src)?;
     while !lazy.complete {
-        let mut more = lazy.index_more(src, u64::MAX)?;
+        let (mut more, _) = lazy.index_step(src, u64::MAX, crate::IndexGoal::All)?;
         packets.append(&mut more);
     }
     if packets.is_empty() {

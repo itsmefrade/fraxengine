@@ -254,6 +254,12 @@ fn video(ent: &Bx<'_>, info: &mut TrackInfo, budget: &mut u32) -> R<()> {
     }
     let kids = boxes(&b[78..], budget)?;
     info.color = colour(&kids);
+    // QuickTime `fiel`: field count (1 progressive, 2 interlaced), then the same detail codes as Matroska's FieldOrder.
+    info.scan = find(&kids, b"fiel").filter(|k| k.body.len() >= 2).and_then(|k| match k.body[0] {
+        1 => Some(crate::ContainerScan::Progressive),
+        2 => Some(crate::ContainerScan::from_field_order(u64::from(k.body[1])).interlaced()),
+        _ => None,
+    });
     let entry = String::from_utf8_lossy(&ent.kind).into_owned();
     let cfg_kind: Option<&[u8; 4]> = match &ent.kind {
         b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => Some(b"hvcC"),
@@ -560,5 +566,43 @@ pub(super) fn parse_stsd(stsd: &[u8], kind: TrackKind, info: &mut TrackInfo, bud
         TrackKind::Video => video(first, info, budget),
         TrackKind::Audio => audio(first, info, budget),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use crate::ContainerScan;
+
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = (u32::try_from(body.len() + 8).unwrap()).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn scan(fiel: Option<[u8; 2]>) -> Option<ContainerScan> {
+        let mut body = vec![0u8; 78];
+        body[24..26].copy_from_slice(&1920u16.to_be_bytes());
+        body[26..28].copy_from_slice(&1080u16.to_be_bytes());
+        if let Some(f) = fiel {
+            body.extend(bx(b"fiel", &f));
+        }
+        let ent = Bx { kind: *b"mp4v", body: &body };
+        let mut info = TrackInfo { kind: TrackKind::Video, ..TrackInfo::default() };
+        video(&ent, &mut info, &mut 1000).unwrap();
+        info.scan
+    }
+
+    #[test]
+    fn fiel_gives_the_scan() {
+        assert_eq!(scan(None), None);
+        assert_eq!(scan(Some([1, 0])), Some(ContainerScan::Progressive));
+        assert_eq!(scan(Some([2, 1])), Some(ContainerScan::TopFieldFirst));
+        assert_eq!(scan(Some([2, 14])), Some(ContainerScan::TopFieldFirst));
+        assert_eq!(scan(Some([2, 6])), Some(ContainerScan::BottomFieldFirst));
+        assert_eq!(scan(Some([2, 9])), Some(ContainerScan::BottomFieldFirst));
+        assert_eq!(scan(Some([2, 0])), Some(ContainerScan::Interlaced));
+        assert_eq!(scan(Some([3, 1])), None);
     }
 }

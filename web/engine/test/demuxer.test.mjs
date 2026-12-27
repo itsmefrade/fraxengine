@@ -131,3 +131,26 @@ test('an MP4 seek starts at the sound stored in front of its keyframe', async t 
   }
   d.close();
 });
+
+test('a Matroska key point previews a seek without moving playback', async t => {
+  const path = process.env.AETHER_KEYPOINT_CLIP;
+  if (!path || !have(path)) return t.skip('set AETHER_KEYPOINT_CLIP to an indexed Matroska video');
+  const d = await openDemuxer({ path });
+  try {
+    const video = d.tracks().find(track => track.kind === 'video');
+    const target = 30_000_000;
+    const point = d.keyPoint(target);
+    assert.ok(point && point.offset > 0 && point.timeUs <= target);
+    function nextVideo() {
+      let packet;
+      while ((packet = d.nextPacket()) && packet.trackId !== video.id);
+      return packet;
+    }
+    assert.ok(nextVideo().ptsUs < point.timeUs);
+    d.seek(target);
+    const landed = nextVideo();
+    assert.ok(landed.key && landed.ptsUs >= point.timeUs && landed.ptsUs <= target);
+  } finally {
+    d.close();
+  }
+});

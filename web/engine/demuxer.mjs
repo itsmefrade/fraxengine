@@ -351,6 +351,19 @@ class WasmDemuxer {
 
   tracks() { this.refresh(); return this._tracks.map(t => ({ ...t })); }
 
+  /** Preview a seek without moving the cursor. The first lookup may read Matroska Cues.
+   * Returns the keyframe time and byte offset (cluster offset for Matroska), or null. */
+  keyPoint(timeUs) {
+    if (!Number.isFinite(timeUs)) return null;
+    this.refresh();
+    const main = this._tracks.filter(t => !t.enhancementLayer);
+    const track = main.find(t => t.kind === 'video') ?? main[0];
+    if (!track) return null;
+    const scale = this.scale.get(track.id);
+    const point = this.wasm.demuxKeyPoint(track.id, Math.round(timeUs / scale));
+    return point ? { timeUs: Math.round(point.pts * scale), offset: point.offset } : null;
+  }
+
   /** Position the cursor on the verified keyframe at or before `timeUs` of the first video track
    *  (first track when there is no video). `timeUs` is on the packets' own timeline (`startTimeUs`
    *  is not 0 for most MPEG-TS files). Audio packets from the same storage position follow. */

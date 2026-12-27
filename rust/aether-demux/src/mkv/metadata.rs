@@ -1,6 +1,8 @@
 use super::{Error, element, uint};
 
-const MAX_TRACKS: usize = 64;
+// Multilingual releases may have over 64 audio, video and subtitle tracks
+// combined. Bound the number of TrackEntry elements, including invalid ones.
+const MAX_TRACKS: usize = 128;
 
 /// One `ContentEncoding` element of a track.
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -32,6 +34,8 @@ pub struct Track<'a> {
     /// Raw body of a `dvcC` or `dvvC` BlockAdditionMapping, with its four character type.
     pub dolby_vision: Option<([u8; 4], &'a [u8])>,
     pub color: Option<crate::ColorInfo>,
+    /// `FlagInterlaced` (1 interlaced, 2 progressive) with the `FieldOrder` of an interlaced track (FFmpeg's reading).
+    pub scan: Option<crate::ContainerScan>,
     pub codec_delay_ns: Option<u64>,
     /// Content encodings sorted by decreasing order, i.e. in the order they are undone.
     pub encodings: Vec<ContentEncoding<'a>>,
@@ -106,6 +110,11 @@ fn track(mut entry: &[u8]) -> Result<Track<'_>, Error> {
         bit_depth: extra.bit_depth,
         dolby_vision: extra.dolby_vision,
         color: extra.color,
+        scan: match extra.interlaced {
+            Some(1) => Some(crate::ContainerScan::from_field_order(extra.field_order.unwrap_or(2))),
+            Some(2) => Some(crate::ContainerScan::Progressive),
+            _ => None,
+        },
         codec_delay_ns: extra.codec_delay_ns,
         encodings: extra.encodings,
     })
@@ -157,6 +166,8 @@ struct Extra<'a> {
     bit_depth: Option<u64>,
     dolby_vision: Option<([u8; 4], &'a [u8])>,
     color: Option<crate::ColorInfo>,
+    interlaced: Option<u64>,
+    field_order: Option<u64>,
 }
 
 fn video<'a>(mut body: &'a [u8], extra: &mut Extra<'a>) -> Result<(), Error> {
@@ -165,6 +176,8 @@ fn video<'a>(mut body: &'a [u8], extra: &mut Extra<'a>) -> Result<(), Error> {
             (0xb0, b) => extra.width = Some(uint(b)?),
             (0xba, b) => extra.height = Some(uint(b)?),
             (0x55b0, b) => extra.color = colour(b)?,
+            (0x9a, b) => extra.interlaced = Some(uint(b)?),
+            (0x9d, b) => extra.field_order = Some(uint(b)?),
             _ => {}
         }
     }
@@ -386,6 +399,34 @@ mod colour_tests {
         assert_eq!(colour(&body).unwrap(), None);
     }
 
+    fn scan_of(video_body: &[u8]) -> Option<crate::ContainerScan> {
+        let mut entry = el(&[0xd7], &[1]);
+        entry.extend(el(&[0x83], &[1]));
+        entry.extend(el(&[0x86], b"V_MPEG4/ISO/AVC"));
+        entry.extend(el(&[0xe0], video_body));
+        track(&entry).unwrap().scan
+    }
+
+    #[test]
+    fn flag_interlaced_and_field_order_give_the_scan() {
+        use crate::ContainerScan::*;
+        let v = |flag: Option<u8>, order: Option<u8>| {
+            let mut b = el(&[0xb0], &[0x07, 0x80]);
+            if let Some(f) = flag { b.extend(el(&[0x9a], &[f])); }
+            if let Some(o) = order { b.extend(el(&[0x9d], &[o])); }
+            scan_of(&b)
+        };
+        assert_eq!(v(None, None), None);
+        assert_eq!(v(Some(0), Some(1)), None);         // undetermined: the field order alone says nothing
+        assert_eq!(v(Some(2), None), Some(Progressive));
+        assert_eq!(v(Some(1), Some(1)), Some(TopFieldFirst));
+        assert_eq!(v(Some(1), Some(14)), Some(TopFieldFirst));
+        assert_eq!(v(Some(1), Some(6)), Some(BottomFieldFirst));
+        assert_eq!(v(Some(1), Some(9)), Some(BottomFieldFirst));
+        assert_eq!(v(Some(1), None), Some(Interlaced)); // FieldOrder defaults to 2, undetermined
+        assert_eq!(v(Some(1), Some(0)), Some(Progressive));
+    }
+
     #[test]
     fn partial_mastering_is_dropped() {
         assert_eq!(mastering(&el(&[0x55, 0xd9], &1000f32.to_be_bytes())).unwrap(), None);
@@ -395,6 +436,23 @@ mod colour_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multilingual_subtitles_past_64_are_visible_and_the_limit_is_bounded() {
+        let mut data = Vec::new();
+        for number in 1..=129u8 {
+            // TrackNumber, TrackType (subtitle), CodecID, Language.
+            data.extend_from_slice(&[0xae, 0x9a, 0xd7, 0x81, number, 0x83, 0x81, 17, 0x86, 0x8b]);
+            data.extend_from_slice(b"S_TEXT/UTF8");
+            data.extend_from_slice(&[0x22, 0xb5, 0x9c, 0x83]);
+            data.extend_from_slice(if number == 68 { b"tur" } else { b"eng" });
+        }
+        let (parsed, errors) = tracks_lenient(&data).unwrap();
+        assert_eq!(parsed.len(), 128);
+        assert_eq!(parsed[67].language, Some("tur"));
+        assert_eq!(parsed.last().unwrap().number, 128);
+        assert_eq!(errors, vec![(None, Error::InvalidMetadata)]);
+    }
 
     #[test]
     fn reads_track_codec_private_and_frame_duration() {
