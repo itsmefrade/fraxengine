@@ -14,10 +14,7 @@
 
 ---
 
-**[Download FraxEngine 0.3.0 for the web](https://github.com/itsmefrade/fraxengine/releases/download/v0.3.0/fraxengine-0.3.0-web.zip)** · [Release notes](https://github.com/itsmefrade/fraxengine/releases/tag/v0.3.0) · [Build from source](#installation)
-
-Unzip the package and serve its contents over HTTPS or on localhost with the [isolation headers](#configuration).
-Open the site in Chrome and choose a local file. The ZIP includes the player, WebAssembly modules, licences and corresponding source.
+**[Build from source](#installation)** · [Quick start](#quick-start) · [Release notes](https://github.com/itsmefrade/fraxengine/releases/latest)
 
 ## Origin
 
