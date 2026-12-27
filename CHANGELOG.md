@@ -5,6 +5,8 @@ All notable changes to FraxEngine are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - `demuxer.keyPoint(timeUs)` returns a seek target and byte offset without moving playback.
@@ -17,7 +19,6 @@ All notable changes to FraxEngine are recorded here. The format follows
 - Seeking beyond a truncated Matroska cue table now searches for the requested cluster.
 - Playback after a seek can finish without indexing the skipped prefix. Explicit full indexing still fills gaps.
 - A short source read can complete a split header without discarding the cached prefix.
-
 - `web/dist-tools/build.sh` builds all four HEVC WebAssembly modules when they are missing; a clean checkout of
   0.1.0 failed the static scan because three of them were never built.
 

@@ -14,6 +14,19 @@
 
 ---
 
+**[Download FraxEngine 0.2.0 for the web](https://github.com/itsmefrade/fraxengine/releases/download/v0.2.0/fraxengine-0.2.0-web.zip)** · [Release notes](https://github.com/itsmefrade/fraxengine/releases/tag/v0.2.0) · [Build from source](#installation)
+
+Unzip the package and serve its contents over HTTPS or on localhost with the [isolation headers](#configuration).
+Open the site in Chrome and choose a local file. The ZIP includes the player, WebAssembly modules, licences and corresponding source.
+
+## What changed in 0.2.0
+
+- Preview a seek with [`keyPoint(timeUs)`](#preview-a-seek) while playback continues at the current position.
+- Seek past incomplete Matroska cue tables and finish playback without scanning the skipped part of a file.
+- Inspect video field order in Matroska and MP4. The MPEG-TS demuxer also identifies MPEG audio layers I, II and III.
+
+See the [changelog](CHANGELOG.md) for build fixes and other changes.
+
 ## Origin
 
 FraxEngine is a browser port of [AetherEngine](https://github.com/superuser404notfound/AetherEngine) by Vincent Herbst,
@@ -21,7 +34,7 @@ a media player engine for Apple platforms. The goal is the same; the stack is no
 WebCodecs, Media Source and WebGPU instead of FFmpeg, VideoToolbox and AVPlayer. What came from where is in
 [NOTICE.md](NOTICE.md); what is different is in [CHANGES.md](CHANGES.md).
 
-Status: research-grade, version 0.1.0.
+**Research-grade.** Chrome on macOS is the primary test platform.
 
 **Broad objective.** Deliver high-end formats such as Dolby Vision, HDR and DTS in Chrome and Safari, as far as the
 hardware of macOS, iOS, Windows and other platforms supports them. Playback should be smooth, without lossy
@@ -29,6 +42,8 @@ translation, and use as little CPU and RAM as possible. Today the engine is meas
 other browsers and platforms are the target, not the current state.
 
 ## Measurements
+
+The benchmarks below cover v0.1.0. We have not repeated them for v0.2.0.
 
 Every number below has a record in [measurements/](measurements/README.md), written to one
 [methodology](measurements/METHODOLOGY.md). MacBook Pro M4 Pro, macOS 27.2, Chrome 157, FraxEngine `v0.1.0`. CPU in %
@@ -116,6 +131,28 @@ const session = new Session({
 await session.open();
 // session.pause(), session.play(), session.seek(timeUs), session.switchAudio(index), session.stop()
 ```
+
+### Preview a seek
+
+In a module worker, pass a local `File` to the demuxer. Times are in microseconds on the track timeline.
+The first lookup may read the Matroska cue table. The cursor stays in place. If the index has no target yet,
+`keyPoint` returns `null`.
+
+```js
+import { openDemuxer } from './engine/demuxer.mjs';
+
+async function previewSeek(file, timeUs) {
+  const demuxer = await openDemuxer(file);
+  try {
+    return demuxer.keyPoint(timeUs);
+  } finally {
+    demuxer.close();
+  }
+}
+```
+
+The result contains `timeUs` and a byte `offset`. For Matroska the offset points to the cluster containing
+the keyframe. For repeated lookups, keep the demuxer open until the last request.
 
 ## Configuration
 
