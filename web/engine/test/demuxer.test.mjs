@@ -2,9 +2,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDemuxer } from '../demuxer.mjs';
-import { fixtureFiles, labFiles, have } from './_helpers.mjs';
+import { join } from 'node:path';
+import { ROOT, fixtureFiles, labFiles, have } from './_helpers.mjs';
 
 const MAX_PACKETS_BIG = 3000;
+
+test('rewinding a complete MP4 after probing, seeking and EOF restores every sample', async () => {
+  const dir = join(ROOT, 'rust/aether-demux/tests/testdata');
+  const d = await openDemuxer({ path: join(dir, 'tiny-hevc.mp4') });
+  try {
+    const read = () => {
+      const packets = [];
+      for (let p; (p = d.nextPacket());) packets.push(p);
+      return packets;
+    };
+    const first = read();
+    assert.ok(first.length > 1);
+    assert.equal(d.rewindIndex(), true);
+    assert.deepEqual(read(), first);
+    d.seek(d.durationUs / 2);
+    assert.ok(d.nextProbePacket(2 << 20));
+    assert.equal(d.rewindIndex(), true);
+    assert.deepEqual(read(), first);
+  } finally { d.close(); }
+  const mkv = await openDemuxer({ path: join(dir, 'tiny-hevc-flac.mkv') });
+  try {
+    assert.equal(mkv.rewindIndex(), false);
+    assert.equal(mkv.wasm.x.aether_demux_rewind_index(), 0);
+  } finally { mkv.close(); }
+});
 
 for (const [name, file] of Object.entries({ ...fixtureFiles, ...labFiles })) {
   test(`demux ${name}`, async t => {
@@ -130,6 +156,25 @@ test('an MP4 seek starts at the sound stored in front of its keyframe', async t 
     for (let i = 1; i < before.length; i++) assert.ok(before[i].ptsUs > before[i - 1].ptsUs, 'audio in order');
   }
   d.close();
+});
+
+test('Matroska CodecDelay is taken off the audio timestamps, as the spec says and ffmpeg does (AAC priming)', async t => {
+  const { hasFfmpeg } = await import('./_helpers.mjs');
+  if (!hasFfmpeg) return t.skip('no ffmpeg');
+  const { mkdtempSync, rmSync } = await import('node:fs'), { tmpdir } = await import('node:os'), { join } = await import('node:path');
+  const { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'codecdelay-')), file = join(dir, 'aac.mkv');
+  try {
+    spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=f=1000:r=48000', '-f', 'lavfi', '-i', 'color=c=black:s=64x64:r=24', '-t', '1', '-c:a', 'aac', '-c:v', 'libx264', '-preset', 'ultrafast', file]);
+    const d = await openDemuxer({ path: file });
+    const a = d.tracks().find(x => x.kind === 'audio');
+    assert.ok(a.codecDelayUs > 20000 && a.codecDelayUs < 22000, `codec delay ${a.codecDelayUs}`);
+    const pts = [];
+    for (let i = 0; i < 60 && pts.length < 2; i++) { const p = d.nextPacket(); if (!p) break; if (p.trackId === a.id) pts.push(p.ptsUs); }
+    // The first frame is the encoder's priming and plays before 0; the second starts at (about) 0.
+    assert.ok(Math.abs(pts[0] + a.codecDelayUs) < 1000, `first ${pts[0]}`);
+    assert.ok(Math.abs(pts[1]) < 1000, `second ${pts[1]}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a Matroska key point previews a seek without moving playback', async t => {

@@ -14,18 +14,10 @@
 
 ---
 
-**[Download FraxEngine 0.2.0 for the web](https://github.com/itsmefrade/fraxengine/releases/download/v0.2.0/fraxengine-0.2.0-web.zip)** · [Release notes](https://github.com/itsmefrade/fraxengine/releases/tag/v0.2.0) · [Build from source](#installation)
+**[Download FraxEngine 0.3.0 for the web](https://github.com/itsmefrade/fraxengine/releases/download/v0.3.0/fraxengine-0.3.0-web.zip)** · [Release notes](https://github.com/itsmefrade/fraxengine/releases/tag/v0.3.0) · [Build from source](#installation)
 
 Unzip the package and serve its contents over HTTPS or on localhost with the [isolation headers](#configuration).
 Open the site in Chrome and choose a local file. The ZIP includes the player, WebAssembly modules, licences and corresponding source.
-
-## What changed in 0.2.0
-
-- Preview a seek with [`keyPoint(timeUs)`](#preview-a-seek) while playback continues at the current position.
-- Seek past incomplete Matroska cue tables and finish playback without scanning the skipped part of a file.
-- Inspect video field order in Matroska and MP4. The MPEG-TS demuxer also identifies MPEG audio layers I, II and III.
-
-See the [changelog](CHANGELOG.md) for build fixes and other changes.
 
 ## Origin
 
@@ -43,7 +35,11 @@ other browsers and platforms are the target, not the current state.
 
 ## Measurements
 
-The benchmarks below cover v0.1.0. We have not repeated them for v0.2.0.
+On an M4 Pro, the v0.3.0 WASM headphone renderer processed 21.33 ms of 7.1.4 audio in **0.144 ms**
+(median of five run medians). This [Node test](measurements/records/engine-030.md) measures the output stage alone.
+The portable and SIMD builds also produced identical samples from a synthetic TrueHD stream.
+
+### Browser playback on v0.1.0
 
 Every number below has a record in [measurements/](measurements/README.md), written to one
 [methodology](measurements/METHODOLOGY.md). MacBook Pro M4 Pro, macOS 27.2, Chrome 157, FraxEngine `v0.1.0`. CPU in %
@@ -79,15 +75,23 @@ Comparison with native players and the method: [player engines on one Mac](measu
 | HDR | HDR10, HDR10+ (scene metadata applied), HLG |
 | Dolby Vision | Profile 5, 8.x, 7 MEL and 7 FEL, composed on the GPU from the RPU; optional bit-exact decode of either layer |
 | Audio | AAC, Opus, FLAC; AC-3, E-AC-3 with JOC (Atmos objects), TrueHD with Atmos objects, DTS core, DTS-HD MA / HRA, DTS:X, LPCM; rendered to the speaker layout or binaural for headphones |
-| Subtitles | PGS, ASS / SSA, SRT, WebVTT |
+| Subtitles | PGS with optional PQ palette conversion, DVD (VobSub), DVB, ASS / SSA, SRT, WebVTT |
 | Sources | local files (read in slices) and HTTP(S) URLs with Range |
 | Extras | a reference player page and a small Jellyfin client |
+
+The [Rust engine](rust/README.md) ships as portable and SIMD WebAssembly. The browser selects SIMD when available
+for 24-bit sample conversion. Decoded channels share one transferable buffer per block. TrueHD Atmos rendering
+to 7.1.4 is [opt-in](web/engine/README.md) with `{ atmos: true }`. The default keeps the channel bed.
+
+The [demuxer](#preview-a-seek) reads field order and can recover from incomplete Matroska cue tables.
+The range reader reuses buffered data on backward seeks and checks the returned byte range before caching it.
+The subtitle renderer limits its bitmap cache by size and keeps pictures near the playhead.
 
 ### What it cannot do
 
 - **No native Dolby Vision display mode.** The output is an HDR canvas; the display is not switched into Dolby Vision.
 - **No bitstream pass-through.** Atmos and DTS:X reach the speakers as decoded PCM, not as signalled objects to a receiver.
-- **No DTS-UHD**, VobSub, DASH or HLS manifests, disc structures (ISO / BD folders), DRM.
+- **No DTS-UHD**, DASH or HLS manifests, disc structures (ISO / BD folders), DRM.
 - **Chrome on macOS is the tested target.** Safari works in part; other browsers and platforms are untested.
 - Real-time 4K FEL depends on the machine; bit-exact modes need several times the CPU of the default.
 
@@ -103,7 +107,8 @@ sh scripts/build.sh          # builds every WebAssembly module into web/
 sh scripts/test.sh           # optional: cargo and node tests
 ```
 
-Toolchain details and build outputs: [docs/build.md](docs/build.md).
+See [build instructions](docs/build.md) and [test coverage](docs/testing.md). With FFmpeg installed, the tests
+generate subtitle pictures locally and compare the decoded DVD and DVB pixels against FFmpeg’s overlay.
 
 ## Quick start
 

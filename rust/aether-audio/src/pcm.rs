@@ -125,7 +125,7 @@ impl PcmDecoder {
         let width = usize::from(bits.div_ceil(8));
         let frames = data.len() / (channels * width);
         let format = self.params.format;
-        let mut planes = vec![Vec::with_capacity(frames); channels];
+        let mut planes: Vec<_> = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
         for f in 0..frames {
             for (c, plane) in planes.iter_mut().enumerate() {
                 let at = (f * channels + c) * width;

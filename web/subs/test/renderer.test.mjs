@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import test from 'node:test';
+import { syntheticPgs } from './synthetic-pgs.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -132,9 +133,9 @@ test('render skips identical frames and follows the video rect', { skip: skipRea
   r.dispose();
 });
 
-test('other tracks are ignored and a vobsub track is rejected', { skip: skipReason }, async () => {
+test('other tracks are ignored and a textst track is rejected', { skip: skipReason }, async () => {
   const r = createSubtitleRenderer(fakeCanvas(), { wasm: WASM });
-  await assert.rejects(r.setTrack({ id: 9, kind: 'subtitle', codec: 'vobsub' }), /unsupported/);
+  await assert.rejects(r.setTrack({ id: 9, kind: 'subtitle', codec: 'textst' }), /unsupported/);
   await r.setTrack({ id: 3, kind: 'subtitle', codec: 'srt' });
   r.pushPacket({ trackId: 4, ptsUs: 0, durationUs: 1e6, data: new TextEncoder().encode('nope') });
   r.pushPacket({ trackId: 3, ptsUs: 0, durationUs: 1e6, data: new TextEncoder().encode('yes') });
@@ -244,4 +245,37 @@ test('PGS from Matroska: bitmaps scaled into the video rect, SDR level applied',
   packets.slice(2).forEach(p => r.pushPacket(p));
   assert.equal(r.render(packets[2].ptsUs + 100_000, rect), true);
   r.dispose();
+});
+
+test('PGS store: kept by bytes too, nearest the newest set, and the set on screen still draws after a jump', { skip: skipReason || (!hasFfmpeg && 'no ffmpeg') }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frax-pgs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const out = path.join(dir, 'pb.mkv');
+  assert.equal(spawnSync('ffmpeg', ['-v', 'error', '-f', 'sup', '-i', 'pipe:0', '-map', '0', '-c', 'copy', out], { input: syntheticPgs() }).status, 0);
+  const d = await openDemuxer({ path: out });
+  const track = d.tracks().find(t => t.kind === 'subtitle');
+  const packets = [];
+  for (let p; (p = d.nextPacket());) packets.push(p);
+  d.close();
+  const span = packets[packets.length - 1].ptsUs + 1_000_000;
+  const budget = 1 << 20;
+  const r = createSubtitleRenderer(fakeCanvas(1920, 1080), { wasm: WASM, createSurface, maxStoredBytes: budget });
+  await r.setTrack(track);
+  // the same sets again and again: a dense track an hour long
+  const rounds = 40;
+  for (let k = 0; k < rounds; k++) for (const p of packets) r.pushPacket({ ...p, ptsUs: p.ptsUs + k * span, data: p.data.slice() });
+  const s = r.stats();
+  assert.ok(s.displayBytes <= budget, `${s.displayBytes} bytes kept`);
+  assert.ok(s.displays < rounds * packets.length);
+  // the newest round is all there and draws
+  const last = (rounds - 1) * span;
+  assert.equal(r.render(last + packets[0].ptsUs + 600_000), true);
+  // a jump back: the sets read again at the landing are kept and draw
+  for (const p of packets) r.pushPacket({ ...p, ptsUs: p.ptsUs + 3 * span, data: p.data.slice() });
+  assert.equal(r.render(3 * span + packets[0].ptsUs + 600_000), true);
+  assert.ok(r.stats().displayBytes <= budget);
+  // playing: the playhead in round 3 and the read-ahead decoding the rounds after it, up to 100 s on; what is on screen stays
+  const ahead = Math.floor(100_000_000 / span);
+  for (let k = 4; k <= 3 + ahead; k++) for (const p of packets) r.pushPacket({ ...p, ptsUs: p.ptsUs + k * span, data: p.data.slice() });
+  assert.equal(r.render(3 * span + packets[0].ptsUs + 600_000), true, 'the set at the playhead was kept');
 });

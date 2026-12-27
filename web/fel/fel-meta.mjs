@@ -219,9 +219,10 @@ export function buildDisplayUniforms({ meta, display, profile, scale, kind, dims
     matrix = [0, 1, 2].map(r => meta.yccToRgb.slice(r * 3, r * 3 + 3));
     offsets = meta.yccOffset;
     const lms = [0, 1, 2].map(r => meta.rgbToLms.slice(r * 3, r * 3 + 3));
-    // P7 signals are BT.2020 R'G'B' after the YCC matrix, HPE * rgb2lms is (nearly) identity there.
-    // P5 (IPTPQc2) signals are L'M'S', the linear stage is the inverse of rgb2lms.
-    linear = profile === 'p5' ? inv3(lms) : mul(HPE_TO_2020, lms);
+    // The linear stage is HPE LMS -> BT.2020 after the RPU's rgb_to_lms, for every profile (libplacebo, AetherEngine's still path).
+    // P7 signals are BT.2020 R'G'B' after the YCC matrix, so the product is (nearly) identity there. P5 (IPTPQc2) signals are L'M'S'
+    // and its rgb_to_lms is only the crosstalk's inverse (1.0425 / -0.0213): taking the inverse of that alone left the picture as LMS, grey.
+    linear = mul(HPE_TO_2020, lms);
   } else {
     ({ matrix, offsets } = bt2020LimitedMatrix());
     linear = IDENTITY;

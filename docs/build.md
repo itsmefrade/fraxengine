@@ -33,6 +33,7 @@ The threaded modules use `-C target-feature=+atomics,+bulk-memory` on stable Rus
 | Module | Source | Installed as | Loaded by |
 | --- | --- | --- | --- |
 | `aether_wasm.wasm` | `rust/` workspace, crate `aether-wasm` | `web/wasm/` | `web/engine/aether-wasm.mjs` (demux, Dolby Vision RPU, audio, VC-1, subtitles, FEL tables) |
+| `aether_wasm_simd.wasm` | same engine with SIMD128 PCM conversion | `web/wasm/` | preferred by the browser loader when SIMD is available, with portable fallback |
 | `aether_hevc_simd.wasm` | `rust/aether-hevc` (SIMD128) | `web/exact/wasm/` | `web/player/js/exact-live.js` (bit exact CPU decode: the High and Reference qualities, the profile 5 fallback without a hardware decoder) |
 | `aether_hevc_simd_recon.wasm` | `rust/aether-hevc --recon` | `web/exact/wasm/` | `web/player/js/dv-path.js` (entropy-only decoder for GPU reconstruction) |
 | `aether_hevc_simd_recon_mt.wasm` | `rust/aether-hevc --recon-threads` | `web/exact/wasm/` | `web/player/js/dv-path.js` with entropy threads (3 above 40 Mbit/s on 6 or more cores, or `?entropythreads=N`) |

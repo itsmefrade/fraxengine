@@ -17,6 +17,7 @@ The full inventory, with versions, licences and open questions, is [web/LICENSES
 
 | Component | Origin | Licence |
 | --- | --- | --- |
+| `rust/aether-subs` | DVD and DVB bitmap decoders based on FFmpeg, see [notice](rust/aether-subs/NOTICE) | upstream LGPL-2.1-or-later, adaptations LGPL-3.0-only |
 | `rust/aether-ac3` | Rust translation of FFmpeg's AC-3 / E-AC-3 decoder | LGPL-2.1-or-later |
 | `rust/aether-vc1` | derived from FFmpeg 7.1's VC-1 decoder | LGPL-2.1-or-later |
 | `rust/aether-audio/vendor/dca` | translation of FFmpeg 8.0's DCA decoder (via harletty-bridge) | LGPL-2.1-or-later |

@@ -1,6 +1,6 @@
 //! Subtitle exports (`aether_subs_*`): one open track per module instance, like the audio decoder.
 //!
-//! Kinds: 0 PGS, 1 ASS/SSA, 2 SRT, 3 WebVTT. Variable results are written to the result buffer.
+//! Kinds: 0 PGS, 1 ASS/SSA, 2 SRT, 3 WebVTT, 4 DVD (VobSub), 5 DVB. Variable results are written to the result buffer.
 //!
 //! Text results are UTF-8 JSON. `aether_subs_open` returns the track info
 //! `{"playResX","playResY","wrapStyle","scaledBorder"}`; `aether_subs_push` returns an array of the
@@ -9,7 +9,7 @@
 //! "spans":[{"t","fn","fs","b","i","u","st","c","oc","bc" ([r,g,b,a]),"bord","shad"}]}`
 //! with lengths in PlayRes units.
 //!
-//! PGS results are little endian binary: `u32 count`, then per display set `i64 start_us,
+//! PGS, DVD and DVB results are little endian binary: `u32 count`, then per display set `i64 start_us,
 //! i64 end_us (-1 = until the next one), u32 video_w, u32 video_h, u32 flags (bit 0 = clear),
 //! u32 bitmaps`, then per bitmap `i32 x, i32 y, u32 w, u32 h, u32 forced` and `w*h*4` RGBA bytes.
 //!
@@ -17,15 +17,35 @@
 //! -2 unsupported kind, -3 unreadable input. Messages go to `aether_last_error`.
 
 use crate::{input, set_error, set_result};
-use aether_subs::{json, pgs, Display, PgsDecoder, TextFormat, TextTrack};
+use aether_subs::{json, pgs, Display, DvbSubDecoder, PgsDecoder, TextFormat, TextTrack, VobSubDecoder};
 use std::cell::RefCell;
 
 enum Open {
     Pgs(PgsDecoder),
+    VobSub(VobSubDecoder),
+    Dvb(DvbSubDecoder),
     Text(TextTrack),
 }
 
 thread_local! { static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) }; }
+thread_local! { static PGS_PQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static VIDEO_SIZE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) }; }
+
+/// The video's size, for the DVD subtitle tracks opened from now on whose `.idx` has no `size:` (their positions are in
+/// the video's frame). Returns 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_subs_video_size(width: u32, height: u32) -> i32 {
+    VIDEO_SIZE.with(|v| v.set((width, height)));
+    0
+}
+
+/// 1: the PGS tracks opened from now on belong to a PQ (HDR) video, and their palettes are converted from PQ to sRGB
+/// (`pgs::pq_to_srgb`, AetherEngine #1006); 0: SDR. Returns 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_subs_pgs_pq(on: u32) -> i32 {
+    PGS_PQ.with(|p| p.set(on != 0));
+    0
+}
 
 fn text_format(kind: u32) -> Option<TextFormat> {
     match kind {
@@ -67,7 +87,16 @@ fn encode_displays(ds: &[Display]) -> Vec<u8> {
 pub unsafe extern "C" fn aether_subs_open(kind: u32, ptr: *const u8, len: usize) -> i32 {
     let hdr = unsafe { input(ptr, len) };
     let (open, info) = if kind == 0 {
-        (Open::Pgs(PgsDecoder::new()), "{\"kind\":\"pgs\"}".to_string())
+        (Open::Pgs(PgsDecoder::with_pq(PGS_PQ.with(|p| p.get()))), "{\"kind\":\"pgs\"}".to_string())
+    } else if kind == 4 {
+        let d = VobSubDecoder::new(hdr, Some(VIDEO_SIZE.with(|v| v.get())));
+        let info = match d.header().size {
+            Some((w, h)) => format!("{{\"kind\":\"vobsub\",\"width\":{w},\"height\":{h}}}"),
+            None => "{\"kind\":\"vobsub\"}".to_string(),
+        };
+        (Open::VobSub(d), info)
+    } else if kind == 5 {
+        (Open::Dvb(DvbSubDecoder::new()), "{\"kind\":\"dvb\"}".to_string())
     } else if let Some(f) = text_format(kind) {
         let t = TextTrack::new(f, hdr);
         let info = json::track_info(t.info());
@@ -104,6 +133,16 @@ pub unsafe extern "C" fn aether_subs_push(pts_us: i64, duration_us: i64, ptr: *c
             set_result(encode_displays(&ds));
             ds.len() as i32
         }
+        Some(Open::Dvb(d)) => {
+            let ds = d.push(pts_us, data);
+            set_result(encode_displays(&ds));
+            ds.len() as i32
+        }
+        Some(Open::VobSub(d)) => {
+            let ds = d.push(pts_us, duration_us, data);
+            set_result(encode_displays(&ds));
+            ds.len() as i32
+        }
         Some(Open::Text(t)) => match t.push_packet(pts_us, duration_us, data) {
             Some(c) => {
                 set_result(format!("[{}]", json::cue(c)).into_bytes());
@@ -127,10 +166,11 @@ pub unsafe extern "C" fn aether_subs_push(pts_us: i64, duration_us: i64, ptr: *c
 pub unsafe extern "C" fn aether_subs_load_file(kind: u32, ptr: *const u8, len: usize) -> i32 {
     let data = unsafe { input(ptr, len) };
     if kind == 0 {
-        return match pgs::parse_sup(data) {
+        let pq = PGS_PQ.with(|p| p.get());
+        return match pgs::parse_sup_with(data, pq) {
             Ok(ds) => {
                 set_result(encode_displays(&ds));
-                OPEN.with_borrow_mut(|o| *o = Some(Open::Pgs(PgsDecoder::new())));
+                OPEN.with_borrow_mut(|o| *o = Some(Open::Pgs(PgsDecoder::with_pq(pq))));
                 ds.len() as i32
             }
             Err(e) => {
@@ -158,6 +198,14 @@ pub extern "C" fn aether_subs_reset() -> i32 {
     OPEN.with_borrow_mut(|o| match o {
         None => -1,
         Some(Open::Pgs(d)) => {
+            d.reset();
+            0
+        }
+        Some(Open::VobSub(d)) => {
+            d.reset();
+            0
+        }
+        Some(Open::Dvb(d)) => {
             d.reset();
             0
         }

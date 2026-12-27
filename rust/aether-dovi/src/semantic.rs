@@ -48,6 +48,62 @@ pub fn convert_rpu_to_81(nal: &[u8]) -> Result<Vec<u8>, SemanticError> {
     rpu.write_hevc_unspec62_nalu().map_err(|_| SemanticError::ParseRejected)
 }
 
+/// The FEL curve fold's writer (upstream AetherEngine 7.61.0): Profile 8.1 that keeps the stream's mapping (libdovi's
+/// mode 2 with the mapping preserved, not `convert_rpu_to_81`'s identity), with `luma_add` added to the luma polynomial piece
+/// by piece: `[c0, c1, c2]` in the mapping's normalised units (`fel::fold::residual_curve`), fitted on the absolute luma
+/// `pivots` given (upstream adds a scene's delta only to a frame whose own pivots are the same). Without `luma_add`, or when
+/// the RPU reuses the previous mapping, the mapping is kept as it is. A luma curve that is not a polynomial on the same pivots,
+/// or uses linear interpolation, is refused.
+pub fn convert_rpu_to_81_folded(nal: &[u8], luma_add: Option<(&[u16], &[[f64; 3]])>) -> Result<Vec<u8>, SemanticError> {
+    let mut rpu = parse_rpu_checked(nal)?;
+    rpu.convert_with_mode(ConversionMode::To81MappingPreserved).map_err(|_| SemanticError::ParseRejected)?;
+    let denom = rpu.header.coefficient_log2_denom;
+    if let (Some((pivots, add)), Some(mapping)) = (luma_add, rpu.rpu_data_mapping.as_mut()) {
+        if !(1..=32).contains(&denom) || rpu.header.coefficient_data_type != 0 {
+            return Err(SemanticError::UnsupportedOrHostileSyntax);
+        }
+        let one = 1i128 << denom;
+        let curve = &mut mapping.curves[0];
+        let poly = curve.polynomial.as_mut().ok_or(SemanticError::UnsupportedOrHostileSyntax)?;
+        let pieces = curve.num_pivots_minus2 as usize + 1;
+        let mut sum = 0u32;
+        let own: Vec<u32> = curve.pivots.iter().map(|&v| { sum += u32::from(v); sum }).collect();
+        if own.len() != pivots.len() || own.iter().zip(pivots).any(|(&a, &b)| a != u32::from(b)) {
+            return Err(SemanticError::UnsupportedOrHostileSyntax);
+        }
+        if add.len() != pieces || poly.poly_order_minus1.len() < pieces || poly.linear_interp_flag.iter().take(pieces).any(|&f| f) {
+            return Err(SemanticError::UnsupportedOrHostileSyntax);
+        }
+        for (i, delta) in add.iter().enumerate() {
+            let order = poly.poly_order_minus1[i] as usize + 1;
+            let mut fixed = [0i128; 3];
+            for (j, f) in fixed.iter_mut().enumerate().take(order + 1) {
+                *f = i128::from(poly.poly_coef_int[i][j]) * one + i128::from(poly.poly_coef[i][j]);
+            }
+            for j in 0..3 {
+                let d = (delta[j] * one as f64).round();
+                if !d.is_finite() || d.abs() > 1e30 {
+                    return Err(SemanticError::UnsupportedOrHostileSyntax);
+                }
+                fixed[j] += d as i128;
+            }
+            let new_order = if fixed[2] != 0 { 2 } else { order };
+            poly.poly_order_minus1[i] = new_order as u64 - 1;
+            poly.poly_coef_int[i].clear();
+            poly.poly_coef[i].clear();
+            for f in fixed.iter().take(new_order + 1) {
+                let int = f.div_euclid(one);
+                if int.abs() > i128::from(i32::MAX) {
+                    return Err(SemanticError::UnsupportedOrHostileSyntax);
+                }
+                poly.poly_coef_int[i].push(int as i64);
+                poly.poly_coef[i].push(f.rem_euclid(one) as u64);
+            }
+        }
+    }
+    rpu.write_hevc_unspec62_nalu().map_err(|_| SemanticError::ParseRejected)
+}
+
 pub fn inspect_rpu(nal: &[u8]) -> Result<RpuSummary, SemanticError> {
     let rpu = parse_rpu_checked(nal)?;
     Ok(RpuSummary {

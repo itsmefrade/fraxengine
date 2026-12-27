@@ -168,6 +168,12 @@ impl FelFrameParams {
         result.disabled = true;
         result
     }
+    /// The same frame with another luma curve: the curve fold's polynomial in place of the stream's (`fel::fold`).
+    pub fn with_luma(&self, luma: Curve) -> Self {
+        let mut result = self.clone();
+        result.curves[0] = luma;
+        result
+    }
     pub fn coefficient_denominator(&self) -> u8 {
         self.denom
     }
@@ -358,7 +364,8 @@ fn from_rpu(rpu: &DoviRpu) -> Result<FelFrameParams> {
         || h.coefficient_log2_denom > 23
         || h.vdr_bit_depth_minus8 > 8
         || h.ext_mapping_idc_0_4 != 0
-        || h.ext_mapping_idc_5_7 != 0
+        // ext_mapping_idc_5_7 are reserved bits that change no arithmetic (ffmpeg and libplacebo skip them).
+        // Some Profile 5 streams set them to 7. Rejecting those streams leaves the picture in IPT.
         || h.chroma_resampling_explicit_filter_flag
     {
         return Err(Error::Unsupported);
@@ -547,7 +554,6 @@ impl MappingHistory {
                 || rpu.header.el_bit_depth_minus8 != 2
                 || rpu.header.coefficient_data_type != 0
                 || rpu.header.ext_mapping_idc_0_4 != 0
-                || rpu.header.ext_mapping_idc_5_7 != 0
                 || rpu.header.chroma_resampling_explicit_filter_flag
                 || rpu.header.coefficient_log2_denom != u64::from(previous.denom)
                 || rpu.header.vdr_bit_depth_minus8 + 8 != u64::from(previous.depth)

@@ -144,7 +144,9 @@ fn enhancement_code(component: u32, x: u32, y: u32) -> u32 {
 }
 fn prediction(component: u32, code: u32, inputs: vec3<u32>) -> u32 {
   let curve = DESC + component * 32u;
-  let pieces = u32(tables[curve]) - 1u;
+  // Up to 9 pivots (8 pieces) fit the descriptor. A count of 0 would wrap to 4 billion and one over 9 would read the piece kinds
+  // as pivots; the RPU guard should keep both out, and this keeps the shader inside its table if one gets through.
+  let pieces = clamp(u32(tables[curve]), 1u, 9u) - 1u;
   var selected = 0u;
   for (var i = 0u; i < pieces; i++) { if (code >= u32(tables[curve + 2u + i])) { selected = i; } }
   if (tables[curve + 11u + selected] == 0) { return u32(tables[PRED + component * 1024u + code]); }

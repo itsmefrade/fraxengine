@@ -51,8 +51,8 @@ fi
 
 if [ "$js" = 1 ]; then
   command -v node >/dev/null 2>&1 || { echo "missing tool: node (22 or newer)" >&2; exit 1; }
-  if [ ! -f "$root/web/wasm/aether_wasm.wasm" ]; then
-    echo "web/wasm/aether_wasm.wasm missing, running scripts/build.sh"
+  if [ ! -f "$root/web/wasm/aether_wasm.wasm" ] || [ ! -f "$root/web/wasm/aether_wasm_simd.wasm" ]; then
+    echo "engine WASM missing, running scripts/build.sh"
     sh "$root/scripts/build.sh"
   fi
   command -v ffmpeg >/dev/null 2>&1 || echo "note: no ffmpeg on PATH, the reference-decode tests skip"

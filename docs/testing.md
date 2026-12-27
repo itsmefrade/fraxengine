@@ -47,3 +47,14 @@ Performance and quality claims are recorded in [measurements/](../measurements/R
 (the engine), `web/player/perf-floor.html` (a plain `<video>`) and `web/player/perf-mse.html` (bare Media Source), driven
 by `web/player/tools/perfrun.py`. Keep the browser window visible while measuring; Chrome pauses or throttles media in a
 hidden page.
+
+## Engine regression checks
+
+The default suite generates Profile 5 metadata in Rust, compares the real FFT against a double-precision
+reference and tests HTTP range recovery with simulated responses. With FFmpeg available, the JavaScript
+tests generate their own PGS stream and encode DVD and DVB subtitles for pixel comparison. The TrueHD
+sample comparison also needs FFmpeg's TrueHD encoder and both engine modules from `sh scripts/build.sh`.
+
+For optional local coverage, set `AETHER_ATMOS_THD` to a raw TrueHD Atmos stream and `AETHER_TRUEHD71_THD`
+to a plain 7.1 stream. Some Rust fixture tests return early when those files are absent. See the
+[measurement record](../measurements/records/engine-030.md) for test inputs, timing and limits.

@@ -1,0 +1,22 @@
+FraxEngine bitmap subtitle decoders
+2026-12-27
+
+The following Rust modules follow the FFmpeg libavcodec subtitle decoders.
+The Rust code uses checked slice reads and returns positioned RGBA bitmaps
+through the FraxEngine subtitle API.
+
+src/dvb.rs    DVB subtitle decoding, libavcodec/dvbsubdec.c
+              Copyright (c) 2005 Ian Caulfield
+src/vobsub.rs DVD subtitle decoding, libavcodec/dvdsubdec.c
+              Copyright (c) 2005 Fabrice Bellard
+
+FFmpeg is free software under the GNU Lesser General Public License,
+version 2.1 or any later version for these two source files. The upstream
+notices and source can be read at
+https://github.com/FFmpeg/FFmpeg/blob/n7.1/libavcodec/dvbsubdec.c
+https://github.com/FFmpeg/FFmpeg/blob/n7.1/libavcodec/dvdsubdec.c
+
+The Rust adaptations are distributed under LGPL version 3, without warranty,
+including any implied warranty of merchantability or fitness for a particular
+purpose. See LICENSE and rust/COPYING-GPL-3.0 in the source distribution.
+The LGPL 2.1 text is also available in rust/aether-vc1/LICENSE.

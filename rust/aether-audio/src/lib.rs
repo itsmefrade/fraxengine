@@ -181,6 +181,7 @@ impl TrueHdDecoder {
 #[cfg(all(target_arch = "wasm32", feature = "legacy-wasm-exports"))]
 mod wasm;
 
+pub mod atmos;
 pub mod bed_regression;
 pub mod decoder;
 pub mod joc;
@@ -189,6 +190,7 @@ pub mod layout;
 pub mod output;
 pub mod pcm;
 pub mod paired;
+pub mod placement;
 pub mod render;
 
 /// Labels of a block, always one per plane. The decoder states them for TrueHD (FBA) streams, but it leaves the order

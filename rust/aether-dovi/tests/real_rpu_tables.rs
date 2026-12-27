@@ -119,3 +119,13 @@ fn corrupted_real_rpu_is_still_rejected_by_the_guard() {
     history.reset(1);
     assert!(gpu_tables_for_rpu(&mut history, 1, &bad).is_err());
 }
+
+#[test]
+fn generated_p5_with_reserved_mapping_bits_produces_tables() {
+    use dolby_vision::rpu::dovi_rpu::DoviRpu;
+    let mut rpu = DoviRpu::profile5_config(&Default::default()).unwrap();
+    rpu.header.ext_mapping_idc_5_7 = 7;
+    let nal = rpu.write_hevc_unspec62_nalu().unwrap();
+    assert_eq!(parse_rpu_checked(&nal).unwrap().header.ext_mapping_idc_5_7, 7);
+    check_tables(&nal, 5);
+}

@@ -1,6 +1,6 @@
 //! Audio decode exports over the `AudioDecoder` trait (TrueHD, DTS, DTS:X, AC-3, E-AC-3, LPCM).
 
-use crate::{input, set_error, set_result};
+use crate::{input, set_error, set_result, with_result};
 use aether_audio::decoder::{self, AudioDecoder, Codec, DecodeError};
 use aether_audio::layout;
 use aether_audio::pcm::{PcmFormat, PcmParams};
@@ -14,7 +14,7 @@ thread_local! {
 }
 
 /// `codec`: 0 TrueHD (`arg` is the presentation index), 1 DTS / DTS-HD MA / HRA, 2 DTS:X 7.1.4,
-/// 3 AC-3, 4 E-AC-3 (both: pure Rust `aether-ac3`, DRC off).
+/// 3 AC-3, 4 E-AC-3 (both: pure Rust `aether-ac3`, DRC off), 5 TrueHD Atmos as 7.1.4 from its bed (plain TrueHD plays its 7.1).
 /// Replaces any open decoder. Returns 0 or a negative status.
 #[unsafe(no_mangle)]
 pub extern "C" fn aether_audio_open(codec: u32, arg: u32) -> i32 {
@@ -24,6 +24,7 @@ pub extern "C" fn aether_audio_open(codec: u32, arg: u32) -> i32 {
         2 => Codec::DtsX,
         3 => Codec::Ac3,
         4 => Codec::Eac3,
+        5 => Codec::TrueHdAtmos,
         _ => {
             set_error(format!("unknown audio codec id {codec}"));
             return -1;
@@ -44,6 +45,16 @@ fn open_decoder(codec: Codec) -> i32 {
             -2
         }
     }
+}
+
+/// No more input: the next pulls give what the decoder still holds (TrueHD Atmos: its 2048 frames and any held blocks).
+#[unsafe(no_mangle)]
+pub extern "C" fn aether_audio_finish() {
+    DECODER.with_borrow_mut(|slot| {
+        if let Some(d) = slot.as_mut() {
+            d.finish();
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -84,25 +95,71 @@ pub extern "C" fn aether_audio_pull() -> i32 {
             Ok(None) => return 1,
             Err(e) => return status(e),
         };
-        let labels = block.labels.join(",");
+        let label_bytes = block.labels.iter().map(String::len).sum::<usize>() + block.labels.len().saturating_sub(1);
         let lossless = block.lossless;
         FLAGS.with(|f| f.set(u32::from(block.lossless) | u32::from(block.joc) << 1 | u32::from(block.joc_rendered) << 2));
         JOC_OBJECTS.with(|j| j.set(block.joc_objects as u32));
-        let planes = block.to_f32();
-        let mut out = Vec::with_capacity(20 + labels.len() + 4 + block.frames * planes.len() * 4);
-        for w in [block.sample_rate, block.frames as u32, planes.len() as u32, labels.len() as u32, u32::from(lossless)] {
-            out.extend(w.to_le_bytes());
-        }
-        out.extend_from_slice(labels.as_bytes());
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        for plane in &planes {
-            out.extend(plane.iter().flat_map(|s| s.to_le_bytes()));
-        }
-        set_result(out);
+        with_result(|out| {
+            out.clear();
+            out.reserve(24 + label_bytes + block.frames * block.channels() * 4);
+            for w in [block.sample_rate, block.frames as u32, block.channels() as u32, label_bytes as u32, u32::from(lossless)] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            for (i, label) in block.labels.iter().enumerate() {
+                if i != 0 { out.push(b','); }
+                out.extend_from_slice(label.as_bytes());
+            }
+            while out.len() % 4 != 0 { out.push(0); }
+            match &block.samples {
+                decoder::Planar::F32(planes) => for plane in planes {
+                    #[cfg(target_endian = "little")]
+                    // SAFETY: f32 slices contain contiguous initialized bytes. The borrow
+                    // ends before the next block and the output owns the only copy.
+                    out.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(plane.as_ptr().cast::<u8>(), plane.len() * 4)
+                    });
+                    #[cfg(target_endian = "big")]
+                    for value in plane { out.extend_from_slice(&value.to_le_bytes()); }
+                },
+                decoder::Planar::I32(planes) => for plane in planes { write_i24(out, plane); },
+            }
+        });
         0
     })
+}
+
+/// Signed 24-bit lossless samples are exactly representable as f32 after scaling.
+fn write_i24(out: &mut Vec<u8>, samples: &[i32]) {
+    const SCALE: f32 = 1.0 / 8_388_608.0;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let samples = {
+        use std::arch::wasm32::*;
+        let mut chunks = samples.chunks_exact(4);
+        out.reserve(samples.len() * 4);
+        for chunk in &mut chunks {
+            let at = out.len();
+            // SAFETY: each chunk has four i32 values, and reserve guarantees at
+            // least 16 spare bytes. The WASM load/store allow unaligned addresses.
+            unsafe {
+                let ints = v128_load(chunk.as_ptr().cast());
+                v128_store(out.as_mut_ptr().add(at).cast(), f32x4_mul(f32x4_convert_i32x4(ints), f32x4_splat(SCALE)));
+                out.set_len(at + 16);
+            }
+        }
+        chunks.remainder()
+    };
+    for &sample in samples { out.extend_from_slice(&(sample as f32 * SCALE).to_le_bytes()); }
+}
+
+#[cfg(test)]
+#[test]
+fn pcm_tail_matches_scalar_at_every_alignment() {
+    let samples = [-8388608, -1, 0, 1, 8388607, 512, -512];
+    for n in 0..=samples.len() {
+        let mut out = vec![0xaa];
+        write_i24(&mut out, &samples[..n]);
+        assert_eq!(&out[1..], samples[..n].iter().flat_map(|&x| (x as f32 / 8388608.0).to_le_bytes()).collect::<Vec<_>>());
+    }
 }
 
 /// Records the error message and maps it to a status code

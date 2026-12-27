@@ -5,6 +5,26 @@ All notable changes to FraxEngine are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- Optional TrueHD Atmos 7.1.4 rendering, DTS:X height handling for additional presentations and an explicit audio drain API.
+- DVD and DVB bitmap subtitles, PQ palette conversion for PGS and a byte budget for decoded pictures.
+- Dolby Vision FEL curve fitting and Profile 8.1 conversion helpers.
+- A SIMD engine build with portable fallback and a per-module SHA-256 identity.
+
+### Changed
+
+- Converted the audio regression stage to a real FFT with a double-precision reference test.
+- Reuse buffered ranges across seeks and reject responses that do not match the requested span.
+- Include the FFmpeg subtitle notices, GNU GPL v3 text and both crc-catalog licence files in web packages.
+
+### Fixed
+
+- Corrected Profile 5 colour conversion and handling of reserved mapping bits.
+- Preserve audio timing across damaged AC-3 frames. Detect field order from AVC and HEVC parameter sets.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

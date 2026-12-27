@@ -195,3 +195,71 @@ function decodeWindowInfo(d, plugin, trackId) {
   }
   throw new Error('no audio');
 }
+
+test('TrueHD Atmos: as many frames out as in, through a switch to the 7.1 and back and the end', async t => {
+  if (!have(fixtureFiles.atmos)) return t.skip('missing fixture');
+  const count = async switches => {
+    const d = await openDemuxer({ path: fixtureFiles.atmos });
+    const track = d.tracks().find(x => x.codec === 'truehd');
+    const plugin = createAudioPlugin(track, switches ? { atmos: true } : { presentation: 2 });
+    plugin.configure(track);
+    let frames = 0, packets = 0, layouts = new Set();
+    for (let p; (p = d.nextPacket());) {
+      if (p.trackId !== track.id) continue;
+      packets++;
+      if (switches && packets === 300) plugin.setAtmos(false);
+      if (switches && packets === 700) plugin.setAtmos(true);
+      for (const r of plugin.decodeAll(p)) { frames += r.frames; layouts.add(r.channels); }
+    }
+    for (const r of plugin.drainAll()) { frames += r.frames; layouts.add(r.channels); }
+    plugin.close(); d.close();
+    return { frames, layouts: [...layouts].sort((a, b) => a - b) };
+  };
+  const plain = await count(false), atmos = await count(true);
+  assert.equal(atmos.frames, plain.frames, 'every frame of the stream, once');
+  assert.deepEqual(atmos.layouts, [8, 12]);
+});
+
+test('a PCM block has one transferable slab independent of later WASM calls', async () => {
+  await initEngine();
+  const w = new AetherWasm(moduleSync());
+  w.audioOpenPcm(0,16,2,48000);
+  w.audioPush(Uint8Array.of(0,64,0,192,0,32,0,224));
+  const {planar} = w.audioPull();
+  assert.equal(planar[0].buffer, planar[1].buffer);
+  w.audioPush(new Uint8Array(8));
+  w.audioPull();
+  const copy = structuredClone(planar, {transfer:[...new Set(planar.map(p=>p.buffer))]});
+  assert.deepEqual(copy.map(p=>[...p]), [[.5,.25],[-.5,-.25]]);
+  w.audioClose();
+});
+
+test('portable and SIMD TrueHD decoding return identical samples', { skip: !hasFfmpeg }, async t => {
+  const { spawnSync } = await import('node:child_process');
+  const { readFile } = await import('node:fs/promises');
+  const tone = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i',
+    'sine=frequency=330:sample_rate=48000:duration=1', '-c:a', 'truehd', '-strict', '-2', '-f', 'truehd', 'pipe:1']);
+  if (tone.status !== 0) return t.skip('FFmpeg TrueHD encoder unavailable');
+  async function decode(name) {
+    const bytes = await readFile(new URL('../../wasm/' + name + '.wasm', import.meta.url));
+    const w = new AetherWasm(await WebAssembly.compile(bytes));
+    w.audioOpen(0, 0);
+    try {
+      w.audioPush(tone.stdout);
+      w.audioFinish();
+      const samples = [];
+      for (let b; (b = w.audioPull());) samples.push(...b.planar[0]);
+      assert.equal(samples.length, 48000);
+      assert.ok(samples.some(x => x > 0.1));
+      return samples;
+    } finally { w.audioClose(); }
+  }
+  assert.deepEqual(await decode('aether_wasm_simd'), await decode('aether_wasm'));
+});
+
+test('TrueHD height rendering is opt-in and respects an explicit presentation', () => {
+  const track = { codec: 'truehd' };
+  assert.equal(createAudioPlugin(track).atmos(), false);
+  assert.equal(createAudioPlugin(track, { atmos: true }).atmos(), true);
+  assert.equal(createAudioPlugin(track, { atmos: true, presentation: 2 }).atmos(), false);
+});

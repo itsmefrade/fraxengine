@@ -23,3 +23,8 @@ cargo build -p aether-wasm --release --locked $offline --target wasm32-unknown-u
 mkdir -p "$project_root/web/wasm"
 cp target/wasm32-unknown-unknown/release/aether_wasm.wasm "$project_root/web/wasm/aether_wasm.wasm"
 ls -l "$project_root/web/wasm/aether_wasm.wasm"
+
+
+# Only the export layer needs SIMD. Keep a portable binary beside it for fallback.
+cargo rustc --release --locked $offline -p aether-wasm --lib --target wasm32-unknown-unknown -- -Ctarget-feature=+simd128
+cp target/wasm32-unknown-unknown/release/aether_wasm.wasm "$project_root/web/wasm/aether_wasm_simd.wasm"

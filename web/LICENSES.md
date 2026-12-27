@@ -10,7 +10,7 @@ release. The build copies this file, the licence texts and every notice listed h
 
 | File in dist/assets/&lt;build&gt;/ | Contains |
 | --- | --- |
-| `wasm/aether_wasm.wasm` | demux (MKV, MP4, TS), Dolby Vision RPU handling, TrueHD, DTS (core, HD, X), AC-3, E-AC-3 (JOC), VC-1, subtitles, session logic, binaural renderer with HRTF data |
+| `wasm/aether_wasm.wasm`, `wasm/aether_wasm_simd.wasm` | demux (MKV, MP4, TS), Dolby Vision RPU handling, TrueHD, DTS (core, HD, X), AC-3, E-AC-3 (JOC), VC-1, subtitles, session logic, binaural renderer with HRTF data |
 | `exact/wasm/aether_hevc_simd.wasm` | bit-exact HEVC Main/Main10 decoder (aether-hevc, a fork of rust_h265) used for Dolby Vision FEL/MEL reconstruction |
 | `player/`, `engine/`, `fel/`, `subs/`, `exact/*.js` | JavaScript and WGSL shaders, shipped unminified and unmodified from `web/` |
 
@@ -32,6 +32,7 @@ browser vendor's licence terms except through those APIs.
 
 | Component | Origin | Licence | Source in repo |
 | --- | --- | --- | --- |
+| `aether-subs` bitmap decoders | Rust adaptations of FFmpeg dvdsubdec.c and dvbsubdec.c | Upstream `LGPL-2.1-or-later`, Rust modules `LGPL-3.0-only` | `rust/aether-subs/NOTICE` |
 | `aether-ac3` 0.1.0 | Rust translation of FFmpeg libavcodec ac3dec, eac3dec, ac3, ac3dsp, kbdwin and libavutil lfg | `LGPL-2.1-or-later` | `rust/aether-ac3` (NOTICE lists the copyright holders) |
 | `aether-vc1` 0.1.0 | derivative of FFmpeg 7.1 VC-1 decoder (vc1*.c, vc1dsp, hpel, h264chroma) | `LGPL-2.1-or-later` | `rust/aether-vc1` (NOTICE, LICENSE) |
 | `dca` 0.9.0 | vendored from harletty/harletty-bridge @ 424c1a72, translation of FFmpeg 8.0 DCA decoder, with local patches (`AETHER-PATCHES.md`) | `LGPL-2.1-or-later` | `rust/aether-audio/vendor/dca` (NOTICE, LICENSE). Releases up to 0.9.0 upstream were labelled Apache-2.0 by mistake, the crate's NOTICE says so. |
@@ -63,7 +64,7 @@ Normal dependencies of `aether-wasm` for `wasm32-unknown-unknown`; versions from
 | bitstream-io | 4.10.0 | MIT/Apache-2.0 | https://github.com/tuffy/bitstream-io |
 | rustfft, primal-check, strength_reduce, transpose | 6.4.1, 0.3.4, 0.2.4, 0.2.3 | MIT OR Apache-2.0 | https://github.com/ejmahler, https://github.com/huonw/primal |
 | num-complex, num-integer, num-traits | 0.4.6, 0.1.47, 0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num |
-| crc, crc-catalog | 3.4.0, 2.5.0 | MIT OR Apache-2.0 | https://github.com/mrhooray/crc-rs, https://github.com/akhilles/crc-catalog (the catalog crate ships no licence file, the id is recorded in third-party.json) |
+| crc, crc-catalog | 3.4.0, 2.5.0 | MIT OR Apache-2.0 | https://github.com/mrhooray/crc-rs, https://github.com/akhilles/crc-catalog (both catalog licence texts are copied from its LICENSES directory) |
 | anyhow, log, thiserror (+ thiserror-impl), proc-macro2, quote, syn | see Cargo.lock | MIT OR Apache-2.0 | https://github.com/dtolnay, https://github.com/rust-lang/log (the last four are compile-time proc-macro helpers, not linked) |
 | memchr | 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | no_std_io2 | 0.9.4 | Apache-2.0 OR MIT | https://github.com/wcampbell0x2a/no-std-io2 |

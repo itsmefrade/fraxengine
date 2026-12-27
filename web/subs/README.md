@@ -11,14 +11,18 @@ Subtitle overlay for the browser player. Decoding lives in Rust (`rust/aether-su
 ```js
 import { createSubtitleRenderer } from './subs/renderer.mjs';
 const r = createSubtitleRenderer(overlayCanvas /* HTMLCanvasElement | OffscreenCanvas */, { whiteLevel: 0.8 });
-await r.setTrack(track);                       // demuxer Track: kind 'subtitle', codec 'pgs'|'ass'|'srt'|'webvtt', description = codec private
+await r.setTrack(track);                       // demuxer Track: kind 'subtitle', codec 'pgs'|'vobsub'|'dvb'|'ass'|'srt'|'webvtt', description = codec private
 for (const p of subtitlePackets) r.pushPacket(p);   // demuxer Packets (ptsUs, durationUs, data); other trackIds are ignored
 r.render(nowUs, { x, y, width, height });      // video rect in canvas pixels; redraws only on change, returns true if something shows
 r.clear();                                     // seek / track switch: wipes the canvas and PGS state
 ```
 
 Formats: ASS/SSA (script header from `description`, packets `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`),
-SRT and WebVTT (Matroska blocks), and PGS (headerless segments per block). SRT and WebVTT markup is rewritten as ASS override
+SRT and WebVTT (Matroska blocks), PGS (headerless segments per block) and DVD subtitles (`S_VOBSUB`: one sub-picture unit
+per block, the `.idx` text as `description` for the palette and frame size; without a `size:` line the positions are taken
+in `track.videoWidth` x `track.videoHeight`) and DVB subtitles (`DVB_SUBTITLE` in MPEG-TS, `S_DVBSUB` in Matroska: the
+segments of one display set per packet). DVD and DVB pictures are decoded as FFmpeg's `dvdsubdec` and `dvbsubdec` do and
+drawn as PGS bitmaps are: the synthetic test compares each decoded picture with FFmpeg’s overlay (`test/bitmap.test.mjs`). SRT and WebVTT markup is rewritten as ASS override
 text in Rust, so all text goes through one cue model (spans with resolved font, size, colours, outline, shadow; alignment,
 margins, `\pos`, `\move` start point, `\fad`) and one drawing path. Supported ASS tags: `\b \i \u \s \fn \fs \c \1c \3c \4c \alpha
 \1a \3a \4a \bord \shad \an \a \pos \move \fad \r \p` and `\N \n \h`; the rest is ignored. WebVTT: `line`, `align`, `size` cue

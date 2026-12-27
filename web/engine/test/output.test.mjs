@@ -259,7 +259,9 @@ for (const mode of ['headphones', 'speakers']) {
     // A mix of 12 correlated channels can exceed full scale; a limiter is not applied silently.
     // Report it, but a binaural render of normal content stays inside a sane range.
     assert.ok(peak < 8, `peak ${peak}`);
-    assert.ok(mean < 2, `mean block cost ${mean} ms must stay well under 2 ms`);
+    // The median: a busy machine takes the thread away for whole blocks, which says nothing of a block's own cost.
+    const median = times[times.length >> 1];
+    assert.ok(median < 2, `median block cost ${median} ms must stay well under 2 ms`);
     out.close();
   });
 }
@@ -277,6 +279,21 @@ test('block cost: 7.1.4 -> binaural in WASM, 1024 frames at 48 kHz', async () =>
   times.sort((a, b) => a - b);
   const mean = times.reduce((a, b) => a + b, 0) / times.length;
   console.log(`  7.1.4 -> binaural: mean ${mean.toFixed(3)} ms, median ${times[1500].toFixed(3)} ms, p99 ${times[2970].toFixed(3)} ms, max ${times.at(-1).toFixed(3)} ms per 1024 frame block (21.3 ms of audio)`);
-  assert.ok(mean < 1, `mean ${mean} ms`);
+  assert.ok(times[1500] < 1, `median ${times[1500]} ms`);
   out.close();
+});
+
+test('speakers: lfeGain mixes the LFE into a stereo fold, and without it the LFE is dropped', async () => {
+  const L = ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR'];
+  const n = 1024;
+  const planes = L.map(l => (l === 'LFE' ? Float32Array.from({ length: n }, () => 0.5) : new Float32Array(n)));
+  const peak = async lfeGain => {
+    const o = await createOutput({ sourceLayout: L, deviceChannels: 2, mode: 'speakers', lfeGain });
+    const out = o.process(planes);
+    const p = Math.max(...out[0].map(Math.abs), ...out[1].map(Math.abs));
+    const d = o.description; o.close(); return { p, d };
+  };
+  const off = await peak(undefined), on = await peak(1);
+  assert.equal(off.p, 0, off.d);
+  assert.ok(on.p > 0.05, `${on.d}: ${on.p}`);
 });

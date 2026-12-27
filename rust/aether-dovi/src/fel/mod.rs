@@ -1,5 +1,6 @@
 //! Experimental scalar FEL reconstruction of LSB-aligned planar 10-bit codes.
 //! This is a reference kernel, not a certified Dolby renderer or browser pipeline.
+pub mod fold;
 mod gpu;
 mod mapping;
 mod plane;

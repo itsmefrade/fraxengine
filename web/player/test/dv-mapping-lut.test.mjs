@@ -57,12 +57,15 @@ test('profile 5: LUT signal through the RPU matrices gives neutral grey at the P
   const meta = fromEngineDisplay(P5_DISPLAY());
   const display = { peakNits: 10000, sdrWhiteNits: 203, sourcePeakNits: 1000, toneMapping: 'off', trims: false };
   const u = buildDisplayUniforms({ meta, display, profile: 'p5', scale: 65536, kind: 1, dims: [3840, 2160, 1920, 1080], canvasColorSpace: 'rec2100-pq', reshape: true });
+  // A neutral input alone cannot distinguish LMS from RGB. Check the red row too.
+  assert.ok(u.data[16] > 3 && u.data[17] < -2 && u.data[18] > 0);
   assert.equal(u.data[55], 1, 'fin.w tells the shader to read the LUT');
   assert.deepEqual([...u.data.subarray(12, 15)], [0, 0.5, 0.5], 'chroma offsets of the IPT signal');
   for (const code of [64, 300, 512, 700]) {
     const sig = [lut[code], lut[1024 + 512], lut[2048 + 512]];
     const out = modelDisplayPixel(sig, u.data, 'rec2100-pq');
-    assert.ok(Math.abs(out[0] - out[1]) < 1e-6 && Math.abs(out[1] - out[2]) < 1e-6, `neutral at ${code}: ${out}`);
+    // The rounded HPE to BT.2020 coefficients preserve grey to within 2e-5 in PQ.
+    assert.ok(Math.max(...out) - Math.min(...out) < 2e-5, `neutral at ${code}: ${out}`);
     // L' = M' = S' = I; the crosstalk matrix rows sum to (17081 - 698) / 16384, so the light is within 0.01 % of PQ(I)
     assert.ok(Math.abs(out[0] - code / 1024) < 2e-4, `level at ${code}: ${out[0]} vs ${code / 1024}`);
   }

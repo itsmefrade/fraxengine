@@ -1,9 +1,20 @@
-//! Experimental port of AetherEngine BedRegression at 74db82a2b02d3e282d8f04a415578e34e936c346.
+//! Port of AetherEngine BedRegression at 74db82a2b02d3e282d8f04a415578e34e936c346.
 //! Inputs are already decoded, aligned planar PCM; placement/panning is external.
-use std::f64::consts::PI;
+//!
+//! The spectra are f32 real FFTs (a 1024-point complex FFT with tables made once, split into the 1025 bins of the
+//! 2048-point window), as upstream's vDSP f32 DFT; the covariances, the Cholesky solve and the energy guard stay f64.
+//! A hop allocates nothing but its placement snapshot. `bed_regression_f64.rs` keeps the first port (an f64 complex
+//! FFT of the whole window) as the reference the tests hold this one to.
 const N: usize = 2048;
 const H: usize = 512;
-const BINS: usize = N / 2 + 1;
+const M: usize = N / 2;
+const BINS: usize = M + 1;
+
+#[cfg(test)]
+#[path = "bed_regression_f64.rs"]
+mod reference;
+
+/// Complex f64, for the per-band solve only.
 #[derive(Clone, Copy, Default, Debug)]
 struct C {
     r: f64,
@@ -11,75 +22,123 @@ struct C {
 }
 impl C {
     fn conj(self) -> Self {
-        Self {
-            r: self.r,
-            i: -self.i,
-        }
+        Self { r: self.r, i: -self.i }
     }
     fn mul(self, b: Self) -> Self {
-        Self {
-            r: self.r * b.r - self.i * b.i,
-            i: self.r * b.i + self.i * b.r,
-        }
+        Self { r: self.r * b.r - self.i * b.i, i: self.r * b.i + self.i * b.r }
     }
     fn add(self, b: Self) -> Self {
-        Self {
-            r: self.r + b.r,
-            i: self.i + b.i,
-        }
+        Self { r: self.r + b.r, i: self.i + b.i }
     }
     fn sub(self, b: Self) -> Self {
-        Self {
-            r: self.r - b.r,
-            i: self.i - b.i,
-        }
+        Self { r: self.r - b.r, i: self.i - b.i }
     }
     fn scale(self, x: f64) -> Self {
-        Self {
-            r: self.r * x,
-            i: self.i * x,
-        }
+        Self { r: self.r * x, i: self.i * x }
     }
 }
-fn fft(a: &mut [C], inverse: bool) {
-    let n = a.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1
-        }
-        j ^= bit;
-        if i < j {
-            a.swap(i, j)
+
+/// Bins whose weights are interpolated between the same two bands.
+struct Segment {
+    start: usize,
+    end: usize,
+    lower: u16,
+    upper: u16,
+}
+
+/// Real FFT of N points through a complex FFT of M = N/2 points (even samples real, odd imaginary).
+struct Fft {
+    /// Bit reversal of 0..M.
+    rev: Vec<u16>,
+    /// exp(-2πi k/M), k < M/2.
+    tw: Vec<[f32; 2]>,
+    /// exp(-2πi k/N), k ≤ M: the split of the half-size transform into the real one.
+    split: Vec<[f32; 2]>,
+    z: Vec<[f32; 2]>,
+}
+impl Fft {
+    fn new() -> Self {
+        let bits = M.trailing_zeros();
+        let unit = |k: usize, n: usize| {
+            let a = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
+            [a.cos() as f32, a.sin() as f32]
+        };
+        Self {
+            rev: (0..M).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect(),
+            tw: (0..M / 2).map(|k| unit(k, M)).collect(),
+            split: (0..BINS).map(|k| unit(k, N)).collect(),
+            z: vec![[0.; 2]; M],
         }
     }
-    let mut len = 2;
-    while len <= n {
-        let ang = (if inverse { 2.0 } else { -2.0 }) * PI / len as f64;
-        let wlen = C {
-            r: ang.cos(),
-            i: ang.sin(),
-        };
-        for start in (0..n).step_by(len) {
-            let mut w = C { r: 1., i: 0. };
-            for k in 0..len / 2 {
-                let u = a[start + k];
-                let v = a[start + k + len / 2].mul(w);
-                a[start + k] = u.add(v);
-                a[start + k + len / 2] = u.sub(v);
-                w = w.mul(wlen)
+    /// Forward DFT of `self.z` in place.
+    fn complex(&mut self) {
+        let z = &mut self.z;
+        for i in 0..M {
+            let j = self.rev[i] as usize;
+            if i < j {
+                z.swap(i, j)
             }
         }
-        len *= 2
+        // First stage: twiddle 1.
+        for p in z.chunks_exact_mut(2) {
+            let (a, b) = (p[0], p[1]);
+            p[0] = [a[0] + b[0], a[1] + b[1]];
+            p[1] = [a[0] - b[0], a[1] - b[1]];
+        }
+        let mut half = 2;
+        while half < M {
+            let step = M / (2 * half);
+            for block in z.chunks_exact_mut(2 * half) {
+                let (lo, hi) = block.split_at_mut(half);
+                for (k, (a, b)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
+                    let w = self.tw[k * step];
+                    let v = [b[0] * w[0] - b[1] * w[1], b[0] * w[1] + b[1] * w[0]];
+                    let u = *a;
+                    *a = [u[0] + v[0], u[1] + v[1]];
+                    *b = [u[0] - v[0], u[1] - v[1]];
+                }
+            }
+            half *= 2
+        }
     }
-    if inverse {
-        for x in a {
-            *x = x.scale(1. / n as f64)
+    /// Bins 0..=M of the windowed `x` (N samples).
+    fn forward(&mut self, x: &[f32], window: &[f32], re: &mut [f32], im: &mut [f32]) {
+        for (n, z) in self.z.iter_mut().enumerate() {
+            *z = [x[2 * n] * window[2 * n], x[2 * n + 1] * window[2 * n + 1]]
+        }
+        self.complex();
+        for k in 0..BINS {
+            let a = self.z[k % M];
+            let b = self.z[(M - k) % M];
+            // even part (a + conj b)/2, odd part (a - conj b)/2i, bin = even + W^k odd
+            let (er, ei) = ((a[0] + b[0]) * 0.5, (a[1] - b[1]) * 0.5);
+            let (or, oi) = ((a[1] + b[1]) * 0.5, (b[0] - a[0]) * 0.5);
+            let w = self.split[k];
+            re[k] = er + w[0] * or - w[1] * oi;
+            im[k] = ei + w[0] * oi + w[1] * or;
+        }
+    }
+    /// N real samples from bins 0..=M; the imaginary parts of DC and Nyquist are not heard, as a real inverse.
+    fn inverse(&mut self, re: &[f32], im: &[f32], out: &mut [f32]) {
+        for k in 0..M {
+            let a = [re[k], if k == 0 { 0. } else { im[k] }];
+            let b = [re[M - k], if k == 0 { 0. } else { im[M - k] }];
+            let (er, ei) = ((a[0] + b[0]) * 0.5, (a[1] - b[1]) * 0.5);
+            let (dr, di) = ((a[0] - b[0]) * 0.5, (a[1] + b[1]) * 0.5);
+            let w = self.split[k];
+            // odd = d · conj(W^k); z = even + i odd, conjugated for the inverse through the forward transform
+            let (or, oi) = (dr * w[0] + di * w[1], di * w[0] - dr * w[1]);
+            self.z[k] = [er - oi, -(ei + or)];
+        }
+        self.complex();
+        let s = 1. / M as f32;
+        for (n, z) in self.z.iter().enumerate() {
+            out[2 * n] = z[0] * s;
+            out[2 * n + 1] = -z[1] * s;
         }
     }
 }
+
 #[derive(Clone, Debug)]
 pub struct Fold {
     pub element: usize,
@@ -113,10 +172,14 @@ pub enum Error {
 pub struct BedRegression {
     cfg: Config,
     inputs: Vec<usize>,
-    bands: Vec<usize>,
-    centers: Vec<f32>,
+    /// Band b covers bins edges[b]..edges[b + 1].
+    edges: Vec<usize>,
+    /// Runs of bins between the same two band centres, and where each bin lies between them.
+    segments: Vec<Segment>,
+    t: Vec<f32>,
     window: Vec<f32>,
     fold: Vec<f32>,
+    fft: Fft,
     bh: Vec<Vec<f32>>,
     eh: Vec<Vec<f32>>,
     hopb: Vec<Vec<f32>>,
@@ -130,6 +193,24 @@ pub struct BedRegression {
     cross: Vec<C>,
     snapshot: Option<Snapshot>,
     ring: Vec<Vec<f32>>,
+    // Per-hop work, kept between hops.
+    bed_re: Vec<Vec<f32>>,
+    bed_im: Vec<Vec<f32>>,
+    lfe_re: Vec<f32>,
+    lfe_im: Vec<f32>,
+    el_re: Vec<Vec<f32>>,
+    el_im: Vec<Vec<f32>>,
+    out_re: Vec<f32>,
+    out_im: Vec<f32>,
+    time: Vec<f32>,
+    active: Vec<bool>,
+    /// (output, bed plane)-major, band-minor.
+    w_re: Vec<f32>,
+    w_im: Vec<f32>,
+    l: Vec<C>,
+    a: Vec<C>,
+    y: Vec<C>,
+    w: Vec<C>,
 }
 impl BedRegression {
     pub fn new(cfg: Config) -> Result<Self, Error> {
@@ -144,18 +225,13 @@ impl BedRegression {
         {
             return Err(Error::InvalidConfig);
         }
-        let inputs: Vec<_> = (0..cfg.bed_channels)
-            .filter(|i| Some(*i) != cfg.bed_lfe)
-            .collect();
+        let inputs: Vec<_> = (0..cfg.bed_channels).filter(|i| Some(*i) != cfg.bed_lfe).collect();
         let nb = inputs.len();
         if nb == 0
             || cfg.fallback.len() != cfg.outputs * nb
             || cfg.fallback.iter().any(|x| !x.is_finite() || x.abs() > 16.)
             || cfg.folds.iter().any(|f| {
-                f.element >= cfg.elements
-                    || !inputs.contains(&f.bed_plane)
-                    || !f.gain.is_finite()
-                    || f.gain.abs() > 16.
+                f.element >= cfg.elements || !inputs.contains(&f.bed_plane) || !f.gain.is_finite() || f.gain.abs() > 16.
             })
         {
             return Err(Error::InvalidConfig);
@@ -177,36 +253,64 @@ impl BedRegression {
         if *edges.last().unwrap() < BINS {
             edges.push(BINS)
         }
-        let mut bands = vec![0; BINS];
-        let mut centers = vec![];
-        for b in 0..edges.len() - 1 {
-            for x in &mut bands[edges[b]..edges[b + 1]] {
-                *x = b
-            }
-            centers.push((edges[b] + edges[b + 1] - 1) as f32 / 2.)
-        }
+        let centers: Vec<f32> = edges.windows(2).map(|e| (e[0] + e[1] - 1) as f32 / 2.).collect();
         let bc = centers.len();
+        let mut segments: Vec<Segment> = vec![];
+        let mut t = vec![0f32; BINS];
+        let mut lo = 0;
+        for f in 0..BINS {
+            while lo + 1 < bc && centers[lo + 1] <= f as f32 {
+                lo += 1
+            }
+            let up = (lo + 1).min(bc - 1);
+            match segments.last_mut() {
+                Some(s) if s.lower as usize == lo => s.end = f + 1,
+                _ => segments.push(Segment { start: f, end: f + 1, lower: lo as u16, upper: up as u16 }),
+            }
+            t[f] = if up != lo && (f as f32) > centers[lo] {
+                ((f as f32 - centers[lo]) / (centers[up] - centers[lo])).min(1.)
+            } else {
+                0.
+            };
+        }
         let window = (0..N)
-            .map(|i| {
-                (0.5f32 - 0.5 * (2. * std::f32::consts::PI * i as f32 / N as f32).cos()).sqrt()
-            })
+            .map(|i| (0.5f32 - 0.5 * (2. * std::f32::consts::PI * i as f32 / N as f32).cos()).sqrt())
             .collect();
         let planes = |c, n| vec![vec![0.; n]; c];
+        let (k, o) = (cfg.elements, cfg.outputs);
         Ok(Self {
             bh: planes(cfg.bed_channels, N),
-            eh: planes(cfg.elements, N),
+            eh: planes(k, N),
             hopb: planes(cfg.bed_channels, H),
-            hope: planes(cfg.elements, H),
-            accum: planes(cfg.outputs, N),
-            ready: planes(cfg.outputs, H),
+            hope: planes(k, H),
+            accum: planes(o, N),
+            ready: planes(o, H),
             cov: vec![C::default(); bc * nb * nb],
-            cross: vec![C::default(); bc * cfg.elements * nb],
+            cross: vec![C::default(); bc * k * nb],
+            bed_re: planes(nb, BINS),
+            bed_im: planes(nb, BINS),
+            lfe_re: vec![0.; BINS],
+            lfe_im: vec![0.; BINS],
+            el_re: planes(k, BINS),
+            el_im: planes(k, BINS),
+            out_re: vec![0.; BINS],
+            out_im: vec![0.; BINS],
+            time: vec![0.; N],
+            active: vec![false; k],
+            w_re: vec![0.; o * nb * bc],
+            w_im: vec![0.; o * nb * bc],
+            l: vec![C::default(); nb * nb],
+            a: vec![C::default(); k * nb],
+            y: vec![C::default(); nb],
+            w: vec![C::default(); o * nb],
             cfg,
             inputs,
-            bands,
-            centers,
+            edges,
+            segments,
+            t,
             window,
             fold,
+            fft: Fft::new(),
             filled: 0,
             consumed: 0,
             written: 0,
@@ -311,7 +415,9 @@ impl BedRegression {
             h[N - H..].copy_from_slice(p)
         }
         if let Some(s) = &self.snapshot {
-            let mut g = s.gains.clone();
+            let mut g = if self.ring.len() == 3 { self.ring.remove(0) } else { vec![] };
+            g.clear();
+            g.extend_from_slice(&s.gains);
             for e in 0..self.cfg.elements {
                 for o in 0..self.cfg.outputs {
                     if !s.placed[e] || o == self.cfg.output_lfe {
@@ -319,89 +425,77 @@ impl BedRegression {
                     }
                 }
             }
-            if self.ring.len() == 3 {
-                self.ring.remove(0);
-            }
             self.ring.push(g)
         }
         let nb = self.inputs.len();
         let k = self.cfg.elements;
         let o = self.cfg.outputs;
-        let bc = self.centers.len();
-        let spec = |p: &[f32]| {
-            let mut a: Vec<C> = p
-                .iter()
-                .zip(&self.window)
-                .map(|(x, w)| C {
-                    r: (x * w) as f64,
-                    i: 0.,
-                })
-                .collect();
-            fft(&mut a, false);
-            a.truncate(BINS);
-            a
-        };
-        let bed: Vec<_> = self.inputs.iter().map(|i| spec(&self.bh[*i])).collect();
-        let lfe = self.cfg.bed_lfe.map(|i| spec(&self.bh[i]));
-        let gains = self.ring.first().cloned();
-        let active: Vec<bool> = (0..k)
-            .map(|e| {
-                gains
-                    .as_ref()
-                    .is_some_and(|g| g[e * o..(e + 1) * o].iter().any(|x| *x != 0.))
-            })
-            .collect();
-        let elems: Vec<_> = (0..k)
-            .map(|e| {
-                if active[e] {
-                    spec(&self.eh[e])
-                } else {
-                    vec![C::default(); BINS]
-                }
-            })
-            .collect();
+        let bc = self.edges.len() - 1;
+        for (j, &i) in self.inputs.iter().enumerate() {
+            self.fft.forward(&self.bh[i], &self.window, &mut self.bed_re[j], &mut self.bed_im[j])
+        }
+        if let Some(i) = self.cfg.bed_lfe {
+            self.fft.forward(&self.bh[i], &self.window, &mut self.lfe_re, &mut self.lfe_im)
+        }
+        let gains = self.ring.first();
+        for e in 0..k {
+            self.active[e] = gains.is_some_and(|g| g[e * o..(e + 1) * o].iter().any(|x| *x != 0.));
+            if self.active[e] {
+                self.fft.forward(&self.eh[e], &self.window, &mut self.el_re[e], &mut self.el_im[e])
+            }
+        }
         for x in self.cov.iter_mut().chain(self.cross.iter_mut()) {
             *x = x.scale(0.5)
         }
-        for f in 0..BINS {
-            let b = self.bands[f];
+        // Σ x·conj(y) over a band's bins, halved into the smoothed spectra.
+        let band_sum = |xr: &[f32], xi: &[f32], yr: &[f32], yi: &[f32]| {
+            let (mut r, mut i) = (0f32, 0f32);
+            for f in 0..xr.len() {
+                r += xr[f] * yr[f] + xi[f] * yi[f];
+                i += xi[f] * yr[f] - xr[f] * yi[f];
+            }
+            C { r: r as f64 * 0.5, i: i as f64 * 0.5 }
+        };
+        for b in 0..bc {
+            let band = self.edges[b]..self.edges[b + 1];
             for i in 0..nb {
+                let (xr, xi) = (&self.bed_re[i][band.clone()], &self.bed_im[i][band.clone()]);
                 for j in i..nb {
                     let p = b * nb * nb + i * nb + j;
-                    self.cov[p] = self.cov[p].add(bed[i][f].mul(bed[j][f].conj()).scale(0.5))
+                    let s = band_sum(xr, xi, &self.bed_re[j][band.clone()], &self.bed_im[j][band.clone()]);
+                    self.cov[p] = self.cov[p].add(s)
                 }
             }
             for e in 0..k {
-                if active[e] {
+                if self.active[e] {
+                    let (xr, xi) = (&self.el_re[e][band.clone()], &self.el_im[e][band.clone()]);
                     for j in 0..nb {
                         let p = b * k * nb + e * nb + j;
-                        self.cross[p] =
-                            self.cross[p].add(elems[e][f].mul(bed[j][f].conj()).scale(0.5))
+                        let s = band_sum(xr, xi, &self.bed_re[j][band.clone()], &self.bed_im[j][band.clone()]);
+                        self.cross[p] = self.cross[p].add(s)
                     }
                 }
             }
         }
-        let mut weights = vec![C::default(); bc * o * nb];
+        self.w_re.fill(0.);
+        self.w_im.fill(0.);
+        let any_active = self.active.iter().any(|x| *x);
         for band in 0..bc {
             let base = band * nb * nb;
-            if gains.is_none() || !active.iter().any(|x| *x) {
+            let Some(gains) = gains.filter(|_| any_active) else {
                 for q in 0..o * nb {
-                    weights[band * o * nb + q].r = self.cfg.fallback[q] as f64
+                    self.w_re[q * bc + band] = self.cfg.fallback[q]
                 }
                 continue;
-            }
+            };
             let trace: f64 = (0..nb).map(|i| self.cov[base + i * nb + i].r).sum();
             if trace <= 1e-12 {
                 continue;
             }
-            let mut l = vec![C::default(); nb * nb];
+            let l = &mut self.l;
             for i in 0..nb {
                 for j in 0..nb {
-                    l[i * nb + j] = if j >= i {
-                        self.cov[base + i * nb + j]
-                    } else {
-                        self.cov[base + j * nb + i].conj()
-                    }
+                    l[i * nb + j] = if j >= i { self.cov[base + i * nb + j] } else { self.cov[base + j * nb + i].conj() }
                 }
                 l[i * nb + i].r += 0.001 * trace / nb as f64 + 1e-15
             }
@@ -429,12 +523,12 @@ impl BedRegression {
             if !ok {
                 continue;
             }
-            let mut a = vec![C::default(); k * nb];
+            let (a, y) = (&mut self.a, &mut self.y);
+            a.fill(C::default());
             for e in 0..k {
-                if !active[e] {
+                if !self.active[e] {
                     continue;
                 }
-                let mut y = vec![C::default(); nb];
                 for i in 0..nb {
                     let mut x = self.cross[band * k * nb + e * nb + i].conj();
                     for q in 0..i {
@@ -450,7 +544,8 @@ impl BedRegression {
                     a[e * nb + i] = x.scale(1. / l[i * nb + i].r).conj()
                 }
             }
-            let mut w = vec![C::default(); o * nb];
+            let w = &mut self.w;
+            w.fill(C::default());
             for c in 0..o {
                 for j in 0..nb {
                     if !self.cfg.folds.is_empty() {
@@ -461,8 +556,8 @@ impl BedRegression {
                     continue;
                 }
                 for e in 0..k {
-                    if active[e] {
-                        let mut g = gains.as_ref().unwrap()[e * o + c] as f64;
+                    if self.active[e] {
+                        let mut g = gains[e * o + c] as f64;
                         if !self.cfg.folds.is_empty() {
                             g += self.fold[e * o + c] as f64
                         }
@@ -480,21 +575,13 @@ impl BedRegression {
                 for i in 0..nb {
                     let mut t = C::default();
                     for j in 0..nb {
-                        let cv = if j <= i {
-                            self.cov[base + j * nb + i]
-                        } else {
-                            self.cov[base + i * nb + j].conj()
-                        };
+                        let cv = if j <= i { self.cov[base + j * nb + i] } else { self.cov[base + i * nb + j].conj() };
                         t = t.add(w[c * nb + j].mul(cv))
                     }
                     eo += t.mul(w[c * nb + i].conj()).r
                 }
             }
-            let bounds = if self.cfg.folds.is_empty() {
-                (0.9, 1.6)
-            } else {
-                (0.5, 2.5)
-            };
+            let bounds = if self.cfg.folds.is_empty() { (0.9, 1.6) } else { (0.5, 2.5) };
             let r = eo / trace;
             let scale = if eo > 1e-15 && r > bounds.1 {
                 (bounds.1 / r).sqrt()
@@ -504,53 +591,50 @@ impl BedRegression {
                 1.
             };
             for q in 0..o * nb {
-                let x = w[q].scale(scale);
-                weights[band * o * nb + q] = C {
-                    r: (x.r as f32) as f64,
-                    i: (x.i as f32) as f64,
-                }
-            }
-        }
-        let mut lower = 0;
-        let mut spectra = vec![vec![C::default(); N]; o];
-        for f in 0..BINS {
-            while lower + 1 < bc && self.centers[lower + 1] <= f as f32 {
-                lower += 1
-            }
-            let upper = (lower + 1).min(bc - 1);
-            let t = if upper != lower && (f as f32) > self.centers[lower] {
-                ((f as f32 - self.centers[lower]) / (self.centers[upper] - self.centers[lower]))
-                    .min(1.)
-            } else {
-                0.
-            };
-            for c in 0..o {
-                if c == self.cfg.output_lfe {
-                    if let Some(l) = &lfe {
-                        spectra[c][f] = l[f]
-                    }
-                    continue;
-                }
-                let mut sum = C::default();
-                for j in 0..nb {
-                    let a = weights[lower * o * nb + c * nb + j];
-                    let b = weights[upper * o * nb + c * nb + j];
-                    sum = sum.add(a.add(b.sub(a).scale(t as f64)).mul(bed[j][f]))
-                }
-                spectra[c][f] = sum
+                self.w_re[q * bc + band] = (w[q].r * scale) as f32;
+                self.w_im[q * bc + band] = (w[q].i * scale) as f32;
             }
         }
         for c in 0..o {
-            for f in 1..N / 2 {
-                spectra[c][N - f] = spectra[c][f].conj()
+            if c == self.cfg.output_lfe {
+                if self.cfg.bed_lfe.is_some() {
+                    self.out_re.copy_from_slice(&self.lfe_re);
+                    self.out_im.copy_from_slice(&self.lfe_im);
+                } else {
+                    self.out_re.fill(0.);
+                    self.out_im.fill(0.);
+                }
+            } else {
+                self.out_re.fill(0.);
+                self.out_im.fill(0.);
+                for j in 0..nb {
+                    let row = (c * nb + j) * bc;
+                    let (wr, wi) = (&self.w_re[row..row + bc], &self.w_im[row..row + bc]);
+                    let (xr, xi) = (&self.bed_re[j], &self.bed_im[j]);
+                    for s in &self.segments {
+                        let (lo, up) = (s.lower as usize, s.upper as usize);
+                        let (ar, ai) = (wr[lo], wi[lo]);
+                        let (dr, di) = (wr[up] - ar, wi[up] - ai);
+                        let r = s.start..s.end;
+                        let (or, oi) = (&mut self.out_re[r.clone()], &mut self.out_im[r.clone()]);
+                        let (xr, xi, t) = (&xr[r.clone()], &xi[r.clone()], &self.t[r]);
+                        for f in 0..t.len() {
+                            let a = ar + dr * t[f];
+                            let b = ai + di * t[f];
+                            or[f] += a * xr[f] - b * xi[f];
+                            oi[f] += a * xi[f] + b * xr[f];
+                        }
+                    }
+                }
             }
-            fft(&mut spectra[c], true);
+            self.fft.inverse(&self.out_re, &self.out_im, &mut self.time);
+            let acc = &mut self.accum[c];
             for i in 0..N {
-                self.accum[c][i] += (spectra[c][i].r as f32) * self.window[i] * 0.5
+                acc[i] += self.time[i] * self.window[i] * 0.5
             }
-            self.ready[c].copy_from_slice(&self.accum[c][..H]);
-            self.accum[c].copy_within(H.., 0);
-            self.accum[c][N - H..].fill(0.)
+            self.ready[c].copy_from_slice(&acc[..H]);
+            acc.copy_within(H.., 0);
+            acc[N - H..].fill(0.)
         }
     }
 }
@@ -634,5 +718,136 @@ mod tests {
             }),
             Err(Error::InvalidSnapshot)
         );
+    }
+
+    /// Runs this version and the f64 reference on the same stream: changing snapshots, an unplaced element, folds or
+    /// none, with or without a bed LFE, no snapshot at all, chunked input and the drain.
+    fn against_reference(cfg: Config, snapshots: bool, tonal: bool, bound: (f64, f64)) {
+        let n = 24_000;
+        // Broadband: a fixed pseudo-random noise per plane, the elements part bed and part their own.
+        let noise = |seed: u32| {
+            let mut s = seed.wrapping_mul(2654435761).max(1);
+            (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s as f32 / u32::MAX as f32 - 0.5) * 0.5
+                })
+                .collect::<Vec<f32>>()
+        };
+        // Or three tones a plane: most bands then hold almost nothing, and the solve there magnifies the f32 spectra's
+        // rounding, as it does upstream's vDSP f32 DFT.
+        let tone = |c: usize| {
+            let seed = 1. + c as f32 * 0.37;
+            (0..n)
+                .map(|i| {
+                    let x = i as f32;
+                    0.3 * (x * 0.013 * seed).sin() + 0.2 * (x * 0.071 / seed).cos() + 0.05 * ((x * 1.37 * seed).sin() * 9.).sin()
+                })
+                .collect::<Vec<f32>>()
+        };
+        let bed: Vec<Vec<f32>> =
+            (0..cfg.bed_channels).map(|c| if tonal { tone(c) } else { noise(c as u32 + 1) }).collect();
+        let el: Vec<Vec<f32>> = (0..cfg.elements)
+            .map(|e| {
+                let own = noise(100 + e as u32);
+                (0..n).map(|i| 0.7 * bed[e % cfg.bed_channels][i] + 0.3 * bed[(e + 2) % cfg.bed_channels][i] + 0.2 * own[i]).collect()
+            })
+            .collect();
+        let mut a = BedRegression::new(cfg.clone()).unwrap();
+        let mut b = reference::BedRegression::new(cfg.clone()).unwrap();
+        let (mut got, mut want) = (vec![vec![]; cfg.outputs], vec![vec![]; cfg.outputs]);
+        let mut p = 0;
+        let mut step = 0;
+        while p < n {
+            let end = (p + 1000 + 317 * (step % 5)).min(n);
+            if snapshots {
+                let s = Snapshot {
+                    placed: (0..cfg.elements).map(|e| !(e == 1 && step % 3 == 0)).collect(),
+                    gains: (0..cfg.elements * cfg.outputs).map(|q| (((q + step) * 7 % 11) as f32 / 10.).min(0.9)).collect(),
+                };
+                a.set_gains(s.clone()).unwrap();
+                b.set_gains(s).unwrap();
+            }
+            let bs: Vec<&[f32]> = bed.iter().map(|x| &x[p..end]).collect();
+            let es: Vec<&[f32]> = el.iter().map(|x| &x[p..end]).collect();
+            for (o, x) in got.iter_mut().zip(a.process(&bs, &es).unwrap()) {
+                o.extend(x)
+            }
+            for (o, x) in want.iter_mut().zip(b.process(&bs, &es).unwrap()) {
+                o.extend(x)
+            }
+            p = end;
+            step += 1
+        }
+        for (o, x) in got.iter_mut().zip(a.drain().unwrap()) {
+            o.extend(x)
+        }
+        for (o, x) in want.iter_mut().zip(b.drain().unwrap()) {
+            o.extend(x)
+        }
+        let (mut max, mut sq, mut energy, mut count) = (0f64, 0f64, 0f64, 0usize);
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(g.len(), n);
+            assert_eq!(w.len(), n);
+            for (x, y) in g.iter().zip(w) {
+                let d = (*x as f64 - *y as f64).abs();
+                max = max.max(d);
+                sq += d * d;
+                energy += (*y as f64).powi(2);
+                count += 1
+            }
+        }
+        let rms = (sq / count as f64).sqrt();
+        assert!(energy / count as f64 > 1e-3, "the stream is not silent");
+        assert!(max < bound.0 && rms < bound.1, "max {max:e} rms {rms:e}");
+    }
+    fn multi(bed_lfe: Option<usize>, folds: Vec<Fold>) -> Config {
+        let bed_channels = 5;
+        let nb = bed_channels - usize::from(bed_lfe.is_some());
+        let outputs = 6;
+        Config {
+            bed_channels,
+            bed_lfe,
+            outputs,
+            output_lfe: 3,
+            fallback: (0..outputs * nb).map(|q| if q / nb == q % nb { 1. } else { 0.1 * (q % 3) as f32 }).collect(),
+            elements: 4,
+            folds,
+        }
+    }
+    #[test]
+    fn matches_the_f64_reference() {
+        let folds = vec![Fold { element: 0, bed_plane: 0, gain: 1. }, Fold { element: 2, bed_plane: 4, gain: 0.7 }];
+        let close = (1e-6, 1e-7);
+        against_reference(multi(Some(3), vec![]), true, false, close);
+        against_reference(multi(None, vec![]), true, false, close);
+        against_reference(multi(Some(3), folds), true, false, close);
+        against_reference(multi(Some(3), vec![]), false, false, close);
+        // Tones: about -92 dB of the signal measured (rms 6.7e-6 at a level of 0.27).
+        against_reference(multi(Some(3), vec![]), true, true, (1e-4, 1e-5));
+    }
+    #[test]
+    fn real_fft_round_trips_and_matches_a_dft() {
+        let mut f = Fft::new();
+        let x: Vec<f32> = (0..N).map(|i| ((i * 37 % 101) as f32 / 50. - 1.) * 0.5).collect();
+        let ones = vec![1f32; N];
+        let (mut re, mut im) = (vec![0.; BINS], vec![0.; BINS]);
+        f.forward(&x, &ones, &mut re, &mut im);
+        for k in [0, 1, 7, 300, 511, 1023, 1024] {
+            let (mut r, mut i) = (0f64, 0f64);
+            for (n, v) in x.iter().enumerate() {
+                let a = -2. * std::f64::consts::PI * (k * n) as f64 / N as f64;
+                r += *v as f64 * a.cos();
+                i += *v as f64 * a.sin();
+            }
+            assert!((re[k] as f64 - r).abs() < 2e-3 && (im[k] as f64 - i).abs() < 2e-3, "bin {k}")
+        }
+        let mut back = vec![0.; N];
+        f.inverse(&re, &im, &mut back);
+        for (a, b) in x.iter().zip(&back) {
+            assert!((a - b).abs() < 1e-5)
+        }
     }
 }

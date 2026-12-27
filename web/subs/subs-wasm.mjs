@@ -3,7 +3,10 @@
 // open track (the module keeps one subtitle track in thread-local state).
 import { AetherWasm, AetherError, loadModule } from '../engine/aether-wasm.mjs';
 
-export const KIND = { pgs: 0, ass: 1, srt: 2, webvtt: 3 };
+export const KIND = { pgs: 0, ass: 1, srt: 2, webvtt: 3, vobsub: 4, dvb: 5 };
+
+/** The kinds decoded to positioned bitmaps rather than text cues. */
+export const isBitmapKind = kind => kind === KIND.pgs || kind === KIND.vobsub || kind === KIND.dvb;
 
 /** Maps `Track.codec` (and the container codec id as a fallback) to a decoder kind, or null. */
 export function subtitleKind(track) {
@@ -14,6 +17,8 @@ export function subtitleKind(track) {
   if (cc === 'S_TEXT/ASS' || cc === 'S_TEXT/SSA' || cc === 'SSA') return KIND.ass;
   if (cc === 'S_TEXT/UTF8' || cc === 'SUBRIP') return KIND.srt;
   if (cc === 'S_HDMV/PGS' || cc === 'HDMV_PGS_SUBTITLE') return KIND.pgs;
+  if (cc === 'S_VOBSUB' || cc === 'DVD_SUBTITLE') return KIND.vobsub;
+  if (cc === 'DVB_SUBTITLE' || cc === 'S_DVBSUB') return KIND.dvb;
   return null;
 }
 
@@ -60,7 +65,7 @@ export function parseDisplays(bytes) {
 
 /**
  * Opens a decoder for a demuxer subtitle track.
- * `push(ptsUs, durationUs, data)` returns `{cues}` (text kinds) or `{displays}` (PGS).
+ * `push(ptsUs, durationUs, data)` returns `{cues}` (text kinds) or `{displays}` (PGS, DVD, DVB).
  */
 export async function openSubtitleDecoder(track, wasmUrl) {
   const kind = subtitleKind(track);
@@ -68,6 +73,11 @@ export async function openSubtitleDecoder(track, wasmUrl) {
   const aw = await AetherWasm.create({}, wasmUrl);
   checkExports(aw);
   const desc = track.description instanceof Uint8Array ? track.description : new Uint8Array(0);
+  // A PGS track of a PQ video: its palette is converted from PQ to sRGB (AetherEngine #1006); older builds lack the export.
+  aw.x.aether_subs_pgs_pq?.(track?.pq ? 1 : 0);
+  // A DVD track's positions are in the video's frame; its .idx usually says the size, else the video's is used.
+  if (kind === KIND.vobsub && !aw.x.aether_subs_video_size) throw new Error('aether wasm has no DVD subtitle decoder: rebuild web/wasm');
+  aw.x.aether_subs_video_size?.(track?.videoWidth ?? 0, track?.videoHeight ?? 0);
   const s = aw.withBytes(desc, (p, l) => aw.x.aether_subs_open(kind, p, l));
   if (s < 0) fail(aw, 'subs_open', s);
   const info = JSON.parse(aw.resultText());
@@ -77,7 +87,7 @@ export async function openSubtitleDecoder(track, wasmUrl) {
     push(ptsUs, durationUs, data) {
       const n = aw.withBytes(data, (p, l) => aw.x.aether_subs_push(BigInt(Math.round(ptsUs)), BigInt(Math.round(durationUs || 0)), p, l));
       if (n < 0) fail(aw, 'subs_push', n);
-      if (kind === KIND.pgs) return { displays: parseDisplays(aw.result()) };
+      if (isBitmapKind(kind)) return { displays: parseDisplays(aw.result()) };
       return { cues: JSON.parse(aw.resultText()) };
     },
     /** Whole sidecar file (`.sup`, `.ass`, `.srt`, `.vtt`); text kinds return `{info, cues}`. */
@@ -88,7 +98,7 @@ export async function openSubtitleDecoder(track, wasmUrl) {
       const j = JSON.parse(aw.resultText());
       return { info: j.track, cues: j.cues };
     },
-    /** After a seek: drops PGS epoch state. */
+    /** After a seek: drops PGS epoch state, a DVD picture still arriving and the DVB page's regions and CLUTs. */
     reset() { aw.x.aether_subs_reset(); },
     close() { aw.x.aether_subs_close(); },
   };

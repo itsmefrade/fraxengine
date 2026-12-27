@@ -78,6 +78,18 @@ export function pcmParams(track) {
   throw new Error(`cannot tell the PCM sample format of ${cc || code || 'track'}; pass track.pcm`);
 }
 
+/** Consecutive blocks of one layout joined, in order. */
+function runs(blocks) {
+  const out = [];
+  let run = [];
+  for (const b of blocks) {
+    if (run.length && (run[0].channels !== b.channels || run[0].layout.join() !== b.layout.join())) { out.push(concat(run)); run = []; }
+    run.push(b);
+  }
+  if (run.length) out.push(concat(run));
+  return out;
+}
+
 function concat(blocks) {
   if (blocks.length === 1) return blocks[0];
   const channels = blocks[0].channels;
@@ -95,7 +107,7 @@ function concat(blocks) {
 class EngineAudioPlugin {
   /**
    * @param {'truehd'|'dts'|'dtsx'|'ac3'|'eac3'|'pcm'} kind
-   * @param {{presentation?: number}} [opts] TrueHD presentation index (default 2: 7.1 bed).
+   * @param {{presentation?: number, joc?: boolean, atmos?: boolean}} [opts] TrueHD: opt into 7.1.4 with atmos: true unless `joc` is false (then the 7.1 bed) or a presentation index is given.
    */
   constructor(kind, opts = {}) {
     this.kind = kind;
@@ -106,10 +118,13 @@ class EngineAudioPlugin {
 
   configure(track = {}) {
     this.close();
+    this.queued = [];
     this.track = track;
     this.wasm = new AetherWasm(moduleSync());
     this.wasm.audioSetJoc(this.opts.joc !== false);
-    if (this.kind === 'truehd') this.wasm.audioOpen(0, this.opts.presentation ?? 2);
+    // TrueHD: Atmos as 7.1.4 built from its lossless 7.1 and steered by its objects (codec 5, rust/aether-audio/src/atmos.rs;
+    // a stream without objects plays its 7.1), unless objects are off (`joc: false`) or a presentation is asked for.
+    if (this.kind === 'truehd') { if (this.atmos()) this.wasm.audioOpen(5, 0); else this.wasm.audioOpen(0, this.opts.presentation ?? 2); }
     else if (this.kind === 'ac3') this.wasm.audioOpen(3, 0);
     else if (this.kind === 'eac3') this.wasm.audioOpen(4, 0);
     else if (this.kind === 'pcm') {
@@ -119,15 +134,59 @@ class EngineAudioPlugin {
     return this;
   }
 
+  /** TrueHD through the bed regression (codec 5): when requested, unless objects are off, or a presentation is asked for. */
+  atmos() {
+    return this.kind === 'truehd' && this.opts.presentation == null && this.opts.joc !== false && this.opts.atmos === true;
+  }
+
+  #pull() {
+    const blocks = this.queued || [];
+    this.queued = [];
+    for (let b; (b = this.wasm.audioPull());) {
+      blocks.push({ frames: b.frames, sampleRate: b.sampleRate, channels: b.channels, layout: b.labels, planar: b.planar, lossless: b.lossless, joc: b.joc });
+    }
+    return blocks;
+  }
+
+  /** Decodes one packet into runs of one layout each, in order (a TrueHD decoder reopened mid-play gives its old layout's
+   *  tail first). Empty while the decoder is priming. */
+  decodeAll(packet) {
+    if (!this.wasm) throw new Error('audio plugin is not configured');
+    this.wasm.audioPush(packet.data ?? packet);
+    this.packets++;
+    return runs(this.#pull());
+  }
+
+  /** End of stream: what the decoder still holds, as runs. */
+  drainAll() {
+    if (!this.wasm) return [];
+    this.wasm.audioFinish();
+    return runs(this.#pull());
+  }
+
+  /** Reopens a TrueHD decoder for another route mid-play; the old one's held frames are kept for the next output, so
+   *  the sound goes on without a gap or a shift (the player's ring is continuous after its first block). */
+  #reopen() {
+    if (!this.wasm) return;
+    this.wasm.audioFinish();
+    const tail = this.#pull();
+    this.configure(this.track);
+    this.queued = tail;
+  }
+
+  /** Headphones or more than 8 speakers: TrueHD Atmos as 7.1.4 (true) or its lossless 7.1 (false). */
+  setAtmos(enabled) {
+    const was = this.atmos();
+    this.opts = { ...this.opts, atmos: !!enabled };
+    if (this.kind === 'truehd' && was !== this.atmos()) this.#reopen();
+  }
+
   /** Decodes one packet (`{data}` or bytes). Returns zero frames while the decoder is priming. */
   decode(packet) {
     if (!this.wasm) throw new Error('audio plugin is not configured');
     this.wasm.audioPush(packet.data ?? packet);
     this.packets++;
-    const blocks = [];
-    for (let b; (b = this.wasm.audioPull());) {
-      blocks.push({ frames: b.frames, sampleRate: b.sampleRate, channels: b.channels, layout: b.labels, planar: b.planar, lossless: b.lossless, joc: b.joc });
-    }
+    const blocks = this.#pull();
     if (!blocks.length) {
       const channels = this.track?.channels ?? 0;
       return { frames: 0, sampleRate: this.track?.sampleRate ?? 48000, channels, layout: [], planar: Array.from({ length: channels }, () => new Float32Array(0)), lossless: true, joc: false };
@@ -140,12 +199,15 @@ class EngineAudioPlugin {
    * Applies from the next packet on and changes the channel layout of the decoded blocks.
    */
   setJoc(enabled) {
+    const was = this.atmos();
     this.opts = { ...this.opts, joc: !!enabled };
     this.wasm?.audioSetJoc(enabled);
+    if (this.kind === 'truehd' && was !== this.atmos()) this.#reopen();   // TrueHD: another decoder, from the next major sync
   }
 
   /** Drops decoder state and reopens it: use after a seek (the next packet starts a new run). */
   flush() {
+    this.queued = [];
     if (this.wasm) this.configure(this.track);
   }
 

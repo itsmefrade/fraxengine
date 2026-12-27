@@ -116,6 +116,71 @@ pub unsafe extern "C" fn aether_dovi_to_81(ptr: *const u8, len: usize) -> i32 {
     }
 }
 
+/// The FEL curve fold's conversion (`semantic::convert_rpu_to_81_folded`): Profile 8.1 keeping the stream's mapping, with a luma
+/// delta added. Input: `[pieces u32 LE][pieces * 3 f64 LE][pieces + 1 absolute luma pivots u16 LE][type-62 NAL]` (no
+/// coefficients or pivots for 0 pieces, which keeps the mapping as it is). The result is the
+/// new NAL. Returns its length or `-(300 + code)`; -1 for a malformed input.
+///
+/// # Safety
+/// `ptr` must reference `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_dovi_to_81_folded(ptr: *const u8, len: usize) -> i32 {
+    let data = unsafe { input(ptr, len) };
+    let Some(pieces) = data.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else { return -1 };
+    let head = if pieces > 0 { 4 + pieces * 24 + (pieces + 1) * 2 } else { 4 };
+    if pieces > 8 || data.len() < head {
+        return -1;
+    }
+    let pivots: Vec<u16> = (0..=pieces).map(|i| u16::from_le_bytes([data[4 + pieces * 24 + i * 2], data[5 + pieces * 24 + i * 2]])).collect();
+    let add: Vec<[f64; 3]> = (0..pieces)
+        .map(|i| std::array::from_fn(|j| f64::from_le_bytes(data[4 + (i * 3 + j) * 8..][..8].try_into().unwrap())))
+        .collect();
+    match semantic::convert_rpu_to_81_folded(&data[head..], (pieces > 0).then_some((pivots.as_slice(), add.as_slice()))) {
+        Ok(nal) => {
+            let n = nal.len() as i32;
+            set_result(nal);
+            n
+        }
+        Err(e) => -(300 + e as i32),
+    }
+}
+
+/// The FEL curve fold's fit for one scene (`fel::fold`): the luma residual of the scene's first frame as a curve on that frame's
+/// luma pivots. Input: `[w, h, ew, eh, rpu_len]` as u32 LE, the frame's type-62 NAL, then the base layer's luma (`w * h` u16 LE,
+/// 10-bit codes) and the enhancement layer's (`ew * eh`). Result: `pieces * 3` f64 LE and the `pieces + 1` absolute luma pivots
+/// as u16 LE, what `aether_dovi_to_81_folded` takes. Returns the piece count; 0 when the RPU carries no residual or no polynomial luma curve; -1 malformed input; -2 a
+/// frame or RPU the fit cannot use.
+///
+/// # Safety
+/// `ptr` must reference `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aether_dovi_fold_fit(ptr: *const u8, len: usize) -> i32 {
+    let data = unsafe { input(ptr, len) };
+    let word = |i: usize| data.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let (Some(w), Some(h), Some(ew), Some(eh), Some(rl)) = (word(0), word(1), word(2), word(3), word(4)) else { return -1 };
+    let (bl_at, el_at) = (20 + rl, 20 + rl + w * h * 2);
+    if w > 8192 || h > 4320 || ew > w || eh > h || data.len() < el_at + ew * eh * 2 {
+        return -1;
+    }
+    let plane = |at: usize, n: usize| -> Vec<u16> { data[at..at + n * 2].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]).min(1023)).collect() };
+    let (bl, el) = (plane(bl_at, w * h), plane(el_at, ew * eh));
+    let mut history = MappingHistory::default();
+    history.reset(0);
+    let Ok(params) = history.resolve(0, &data[20..20 + rl]) else { return -2 };
+    if params.disable_residual() || !matches!(params.curves()[0].pieces().first(), Some(fel::Piece::Polynomial { .. })) {
+        return 0;
+    }
+    let (Ok(bp), Ok(ep)) = (fel::Plane::new(&bl, w, h, w), fel::Plane::new(&el, ew, eh, ew)) else { return -2 };
+    let Ok(tables) = params.nlq_tables(fel::ReconstructionMode::UpstreamVdrF64) else { return -2 };
+    let Some(samples) = fel::fold::draw_samples(bp, ep, &tables[0], fel::fold::DEFAULT_SAMPLES, 0x5EED) else { return -2 };
+    let luma = &params.curves()[0];
+    let r = fel::fold::residual_curve(&samples, luma.pivots(), 1024.0, f64::from(1u32 << params.vdr_depth()));
+    let mut out: Vec<u8> = r.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    out.extend(luma.pivots().iter().flat_map(|v| v.to_le_bytes()));
+    set_result(out);
+    r.len() as i32
+}
+
 thread_local! {
     static FEL: RefCell<MappingHistory> = RefCell::new(MappingHistory::default());
 }

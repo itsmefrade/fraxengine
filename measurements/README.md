@@ -3,6 +3,8 @@
 Each file in [records/](records/) is one measurement, written as described in [METHODOLOGY.md](METHODOLOGY.md).
 `Unknown` in a record means the value was not recorded, not that it was zero.
 
+[Audio processing and bitmap subtitle checks for v0.3.0](records/engine-030.md)
+
 ## Dolby Vision
 
 | Record | Type | Status | In one line |

@@ -118,3 +118,13 @@ test('an SPS that states no colour is relabelled anyway, full range for the prof
   assert.equal(packetFullRange(sdr.data, 4, { primaries: 1, transfer: 13 }), null);
   assert.equal(packetFullRange(relabelPacketSps(packet, 4, { primaries: 1, transfer: 13, matrix: 9 }).data, 4, { primaries: 1, transfer: 13 }), false);
 });
+
+test('Dolby Vision Profile 20 (MV-HEVC) is read as Profile 5 for its base view (upstream 7.68.0)', async () => {
+  const { parseDolbyVisionRecord } = await import('../demuxer.mjs');
+  const p20 = parseDolbyVisionRecord(Uint8Array.of(1, 0, (20 << 1) | 0, (6 << 3) | 0b101, 0));
+  assert.equal(p20.profile, 5);
+  assert.equal(p20.sourceProfile, 20);
+  assert.equal(p20.level, 6);
+  assert.equal(p20.elPresent, false);
+  assert.equal(parseDolbyVisionRecord(Uint8Array.of(1, 0, 8 << 1, (6 << 3) | 0b101, 0x10)).sourceProfile, undefined);
+});

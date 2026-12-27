@@ -54,6 +54,9 @@ step "aether_wasm.wasm (rust workspace, crate aether-wasm)"
 (cd "$root/rust" && cargo build -p aether-wasm --release --locked $offline --target wasm32-unknown-unknown)
 mkdir -p "$root/web/wasm"
 cp "$root/rust/target/wasm32-unknown-unknown/release/aether_wasm.wasm" "$root/web/wasm/aether_wasm.wasm"
+step "aether_wasm_simd.wasm (SIMD PCM conversion)"
+(cd "$root/rust" && cargo rustc --release --locked $offline -p aether-wasm --lib --target wasm32-unknown-unknown -- -Ctarget-feature=+simd128)
+cp "$root/rust/target/wasm32-unknown-unknown/release/aether_wasm.wasm" "$root/web/wasm/aether_wasm_simd.wasm"
 
 # 2. Bit-exact HEVC decoder (rust/aether-hevc, its own workspace). build-wasm.sh writes rust/aether-hevc/dist/.
 hevc="$root/rust/aether-hevc"

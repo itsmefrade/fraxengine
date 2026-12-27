@@ -111,7 +111,7 @@ SOURCE_EXCLUDE_SUFFIX = {'.wasm', '.mkv', '.mp4', '.m2ts', '.mov', '.ts', '.hevc
 
 def make_source_archive(dest):
     """Corresponding source for the WASM binaries (LGPL): `git archive HEAD` of the committed tree (never the dirty working tree)."""
-    roots = ['rust', 'web', 'LICENSE', 'NOTICE.md', 'docs']
+    roots = ['rust', 'web', 'LICENSE', 'NOTICE.md', 'docs', 'scripts/build.sh']
     tmp = Path(str(dest) + '.tar.tmp')
     subprocess.run(['git', '-C', str(REPO), 'archive', '--format=tar', '--prefix=aether-web-source/', '-o', str(tmp), 'HEAD', *roots], check=True)
     def keep(ti):
@@ -166,6 +166,10 @@ def third_party(legal):
         for f in sorted(Path(p['manifest_path']).parent.iterdir()):
             if f.is_file() and LICENSE_FILE.match(f.name):
                 shutil.copy2(f, d / f.name)
+        # crc-catalog distributes both texts under the REUSE directory.
+        if p['name'] == 'crc-catalog':
+            for name in ('MIT.txt', 'Apache-2.0.txt'):
+                shutil.copy2(Path(p['manifest_path']).parent / 'LICENSES' / name, d / name)
         index.append({'name': p['name'], 'version': p['version'], 'license': p['license'], 'repository': p['repository'],
                       'source': p['source'].split('#')[0], 'licenseFiles': sorted(x.name for x in d.iterdir())})
     (legal / 'third-party.json').write_text(json.dumps(index, indent=1) + '\n')
@@ -236,6 +240,8 @@ def main():
     shutil.copy2(REPO / 'LICENSE', legal / 'LICENSE')
     shutil.copy2(WEB / 'LICENSES.md', legal / 'LICENSES.md')
     notices = {
+        'aether-subs': REPO / 'rust/aether-subs/NOTICE',
+        'GPL-3.0': REPO / 'rust/COPYING-GPL-3.0',
         'aether-ac3': REPO / 'rust/aether-ac3/NOTICE', 'aether-vc1': REPO / 'rust/aether-vc1/NOTICE',
         'aether-vc1-LICENSE': REPO / 'rust/aether-vc1/LICENSE', 'aether-joc': REPO / 'rust/aether-joc/NOTICE',
         'aether-hevc': REPO / 'rust/aether-hevc/NOTICE', 'rust_h265-MIT': REPO / 'rust/aether-hevc/vendor/rust_h265/LICENSE-MIT',
@@ -261,6 +267,8 @@ def main():
         f'Build id: {build_id}\nRepository commit: {commit} (working tree {"had uncommitted changes, which are NOT in the archive" if dirty else "clean"})\n'
         + ('Archive: source/' + src_name + ' (git archive of that commit; rust/ workspace, web/ tree, LICENSE, docs). ' if not a.no_source else 'Archive: not included in this build. ')
         + '\nRebuild the WASM from the archive (its test fixtures are left out, so skip `cargo test`):\n'
+        '  sh scripts/build.sh  # portable and SIMD engine plus all four HEVC modules\n'
+        'Individual build examples (run separately from the source root):\n'
         '  cd rust && cargo build -p aether-wasm --release --locked --target wasm32-unknown-unknown   # -> web/wasm/aether_wasm.wasm\n'
         '  cd rust/aether-hevc && sh build-wasm.sh   # dist/aether_hevc_simd.min.wasm -> web/exact/wasm/aether_hevc_simd.wasm\n'
         'Then python3 web/dist-tools/assemble.py. Full flow: web/README.md and docs/deploy.md.\n'

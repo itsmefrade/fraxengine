@@ -37,7 +37,7 @@ no `description`, which is how WebCodecs wants them). A WAV track is `codec 'pcm
 lands within the byte-to-time model's error for the others (CBR AC-3 / E-AC-3 / DTS core: milliseconds; TrueHD, DTS-HD MA, AAC: a few percent), always on a key packet at or before the target (TrueHD: a major sync).
 `d.complete` means the region being read reaches the end of the file. Tests: `test/raw.test.mjs`, fixtures from `rust/aether-demux/tests/rawfixtures/generate.sh`.
 
-Subtitle `codec` names are the ones web/subs expects: `S_HDMV/PGS` and TS `hdmv_pgs_subtitle` -> `pgs`, `S_TEXT/ASS|SSA` -> `ass`,
+DVD subtitles use `vobsub` and DVB subtitles use `dvb`. Other subtitle `codec` names are the ones web/subs expects: `S_HDMV/PGS` and TS `hdmv_pgs_subtitle` -> `pgs`, `S_TEXT/ASS|SSA` -> `ass`,
 `S_TEXT/UTF8` and MP4 `tx3g` -> `srt`, `D_WEBVTT/SUBTITLES`, `S_TEXT/WEBVTT` and MP4 `wvtt` -> `webvtt` (the raw id stays in `containerCodec`).
 
 MPEG-TS / M2TS (auto-detected, `d.container === 'mpegts'`):
@@ -88,6 +88,11 @@ now also reports `dvh1.PP.LL`, never `hvc1.08.09`); a Matroska track keeps the b
 
 Matroska keyframes: for H.264 / HEVC `key` is the container flag AND a payload check (IDR / IRAP, `aether_demux_verify_keyframe`), so it equals ffprobe's flag on POCAWE (25 of 1436) where muxers flag non-IDR I pictures
 as keys. The first picture of a file can be `key: false`; a decoder still has to start there. Streams with recovery point SEI keyframes (ffprobe marks them) stay non-key here (stricter than the container, as before for `seek`).
+
+For TrueHD Atmos, call `createAudioPlugin(track, { atmos: true })` without an explicit presentation.
+Use `decodeAll(packet)` to consume every output layout and `drainAll()` at end of stream.
+`setAtmos(enabled)` switches between the channel bed and 7.1.4 rendering, preserving the previous layout’s tail.
+Each height channel is estimated from the lossless bed using object metadata. The default remains the channel bed.
 
 Audio: `createAudioPlugin(track, {presentation = 2, dtsx = false})` returns `null` for `mp4a.*`, `opus`, `flac`, `mp3`, `vorbis`
 and a plugin for `truehd`, `dts`, `ac3`, `eac3` and `pcm` (MP4 spellings `ac-3`, `ec-3`, `mlpa`, `dtsc|h|e|l`, `pcm-s16le`... are

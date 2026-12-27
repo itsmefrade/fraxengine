@@ -10,7 +10,8 @@
 // block on source reads, so call them from a Worker. See README.md.
 
 import { AetherWasm, loadModule, moduleSync, SDR_CARRIER, P5_CARRIER } from './aether-wasm.mjs';
-import { createSource, sourceTrace } from './sources.mjs';
+import { createSource, readIndexedText, ReadWindow, sourceTrace } from './sources.mjs';
+import { avccReorderDepth, videoScan } from './video-scan.mjs';
 
 const RECORD_BYTES = 48;
 const DEMUX_ERRORS = { '-2': 'indexing or seek failed', '-3': 'host read failed' };
@@ -18,7 +19,7 @@ const DTS_MIN_AHEAD = 16;     // fewest look-ahead packets when the frames are h
 const DTS_AHEAD_BYTES = 1 << 20; // ...stop looking ahead beyond this much video data: over HTTP every byte walked is a fetched block
 const DTS_LOOKAHEAD = 32; // Matroska B-frame reorder window, in packets of one video track
 const DTS_PROBE = 64; // packets inspected to size the constant dts offset
-// The look-ahead above is a guess for streams that do not say how far they reorder. HEVC says it in the SPS: with a depth of D
+// The look-ahead above is a guess for streams that do not say how far they reorder. AVC and HEVC can signal it in the SPS: with a depth of D
 // the smallest timestamp still to come is among the next D + 1 packets, and D frame durations is the largest a picture can be
 // ahead of its place in display order. Reading 17 packets (4.8 MB of a 39 Mbit/s 4K file) before the first packet cost about
 // 330 ms of an 850 ms start on an 85 Mbit/s link, and again after every seek. Beyond this offset the measured one is used.
@@ -103,7 +104,9 @@ function mapCodec(t, priv) {
     if (up === 'A_EAC3' || c === 'ec-3' || c === 'eac3') return 'eac3';
     if (up === 'A_AC3' || c === 'ac-3' || c === 'ac3') return 'ac3';
     if (up.startsWith('A_PCM') || /^(sowt|twos|lpcm|ipcm|pcm_bluray)$/.test(c)) return 'pcm';
-    if (up.startsWith('A_MPEG/L3')) return 'mp3';
+    // Layer I and II go to the browser's MP3 decoder too: Chrome's WebCodecs 'mp3' decodes them (an MP2 stream at 192 kbit/s gave its
+    // 440 Hz tone, 1152 samples a frame). Without this an MP2 track (DVB, older Matroska and MP4) played the picture without sound.
+    if (up.startsWith('A_MPEG/L') || c === 'mp1' || c === 'mp2') return 'mp3';
     if (up === 'A_VORBIS') return 'vorbis';
     return c;
   }
@@ -119,7 +122,7 @@ export function subtitleCodec(c) {
   if (up === 'S_TEXT/WEBVTT' || up.startsWith('D_WEBVTT') || up === 'WVTT') return 'webvtt';
   if (up === 'S_VOBSUB') return 'vobsub';
   if (up === 'HDMV_TEXTST') return 'textst';
-  if (up === 'DVB_SUBTITLE') return 'dvb';
+  if (up === 'DVB_SUBTITLE' || up === 'S_DVBSUB') return 'dvb';
   return c;
 }
 
@@ -194,6 +197,9 @@ function hvccHasSps(hvcc) {
 /** dvcC / dvvC: profile 7 bits, level 6 bits, rpu/el/bl present flags. */
 export function parseDolbyVisionRecord(r) {
   if (!r || r.length < 4) return null;
+  // Profile 20 is Dolby Vision on MV-HEVC (Apple's 3D). In 2D its base view plays as Profile 5: its RPU already is a Profile 5
+  // RPU (upstream AetherEngine 7.68.0). The second view is left out on the way to the decoder (`sourceProfile`).
+  if (r[2] >> 1 === 20) return { ...parseDolbyVisionRecord(Uint8Array.of(r[0], r[1], (5 << 1) | (r[2] & 1), r[3] & ~2, ...r.subarray(4))), sourceProfile: 20 };
   return {
     profile: r[2] >> 1,
     level: ((r[2] & 1) << 5) | (r[3] >> 3),
@@ -261,11 +267,13 @@ function buildTrack(t, container) {
   // {primaries, transfer, matrix, fullRange, mastering, contentLight}, each null when the container is silent. Not `track.color`: session.js
   // reads that name for the HDR anchor and the subtitle white level, and neither was ever measured with a value in it.
   if (t.color) track.containerColor = t.color;
+  if (t.scan) track.containerScan = t.scan;
   if (t.language) track.language = t.language;
   if (t.name) track.name = t.name;
   if (t.defaultDurationNs) track.defaultDurationUs = Math.round(t.defaultDurationNs / 1000);
-  if (container === 'matroska' && t.kind === 'video' && /^(hvc1|hev1)/.test(track.codec) && track.defaultDurationUs) {
-    const d = hvccReorderDepth(priv);
+  if (container === 'matroska' && t.kind === 'video' && track.defaultDurationUs) {
+    const d = /^(hvc1|hev1)/.test(track.codec) ? hvccReorderDepth(priv)
+      : /^avc1/.test(track.codec) && !t.annexB ? avccReorderDepth(priv) : null;
     if (d !== null && d * track.defaultDurationUs <= REORDER_SHIFT_MAX_US) track.reorderDepth = d;
   }
   if (t.dolbyVision) {
@@ -282,6 +290,9 @@ function buildTrack(t, container) {
       }
     }
   }
+  // Progressive or interlaced (upstream 7.58 `sourceVideoScan`). An MPEG-TS track has no parameter sets here yet; the player's
+  // start scan builds them from the first keyframe and reads the scan again.
+  if (track.kind === 'video') track.scan = videoScan(track);
   return track;
 }
 
@@ -311,12 +322,26 @@ class WasmDemuxer {
     const list = info.tracks.filter(t => t.kind !== 'other');
     this._tracks = list.map(t => buildTrack(t, info.container));
     this.scale = new Map(info.tracks.map(t => [t.id, 1e6 / t.timescale]));
+    // Matroska's CodecDelay is to be subtracted from every block timestamp of its track to get the time it plays (the decoder
+    // discards that many samples: AAC's priming, Opus's pre-skip). Unapplied, AAC from ffmpeg (1024 samples) played 21 ms
+    // late against its picture on the MSE route, measured beside Chrome's own player on the same file as MP4.
+    this.delayUs = new Map(info.tracks.filter(t => t.codecDelayNs > 0 && t.kind === 'audio').map(t => [t.id, Math.round(t.codecDelayNs / 1000)]));
     this.keep = new Set(this._tracks.map(t => t.id));
     this.durationUs = info.durationNs == null ? null : Math.round(info.durationNs / 1000);
     this.omittedTracks = info.omittedTracks;
     this.omittedTrackReasons = info.omittedTrackReasons ?? [];
     this.fragmented = !!info.fragmented;
     this.timelineBreaks = (info.timelineBreaks ?? []).map(b => ({ offset: b.offset, shiftUs: Math.round(b.shiftTicks * 1e6 / 90000) }));
+  }
+
+  /** Let the Rust reader distinguish the span from an end timestamp after the start scan. */
+  settleDuration() {
+    if (!this.mkv) return false;
+    const ns = this.wasm.demuxSettleDurationNs?.(this.source?.durationReader?.());
+    if (!(ns > 0 && ns < this.info.durationNs)) return false;
+    this.info.durationNs = ns;
+    this.durationUs = Math.round(ns / 1000);
+    return true;
   }
 
   /** Re-reads the track list and breaks when indexing discovered more (MPEG-TS). */
@@ -348,20 +373,54 @@ class WasmDemuxer {
   get complete() { return this.wasm.x.aether_demux_complete() === 1; }
   /** Matroska: places where data was skipped so far (a bad block, the rest of a corrupt or cut cluster); those packets are missing. */
   get damaged() { return this.wasm.x.aether_demux_damaged?.() ?? 0; }
+  /** Those of them that left a hole in the film (the rest of a cluster or more), not a single odd block. */
+  get lost() { return this.wasm.x.aether_demux_lost?.() ?? 0; }
 
   tracks() { this.refresh(); return this._tracks.map(t => ({ ...t })); }
 
-  /** Preview a seek without moving the cursor. The first lookup may read Matroska Cues.
-   * Returns the keyframe time and byte offset (cluster offset for Matroska), or null. */
-  keyPoint(timeUs) {
-    if (!Number.isFinite(timeUs)) return null;
-    this.refresh();
-    const main = this._tracks.filter(t => !t.enhancementLayer);
-    const track = main.find(t => t.kind === 'video') ?? main[0];
-    if (!track) return null;
-    const scale = this.scale.get(track.id);
-    const point = this.wasm.demuxKeyPoint(track.id, Math.round(timeUs / scale));
-    return point ? { timeUs: Math.round(point.pts * scale), offset: point.offset } : null;
+  /** Probe the first PTS and codec headers in storage order. A fresh Matroska cursor can start with
+   *  audio before the first keyframe. Leave the packets in the normal queue so nextMatroska still
+   *  computes every DTS, without reopening the source. A sparse track can make the scan very long:
+   *  past the retention limit drop the queue and have the caller reopen or seek as before. */
+  nextProbePacket(retainBytes) {
+    if (!this.mkv) return this.nextPacket();
+    if (this.probeDiscarded) {
+      const p = this.readRaw();
+      return p && this.settleKey(p);
+    }
+    // Each index step consumes at least one whole EBML element. Stop on the first block instead
+    // of walking a full playback batch before the audio/video headers can reach the host.
+    if (this.queue.length === this.count && this.wasm.x.aether_demux_index_more) {
+      for (let i = 0; i < 16 && !this.complete; i++) {
+        const n = this.wasm.x.aether_demux_index_more(1n);
+        if (n < 0) this.wasm.fail('demux_index_more', n, DEMUX_ERRORS);
+        if (n > 0) break;
+      }
+    }
+    if (!this.enqueue()) return null;
+    const p = this.loadPayload(this.queue[this.queue.length - 1]);
+    this.probeBytes = (this.probeBytes || 0) + p.data.byteLength;
+    if (this.probeBytes > retainBytes) {
+      this.probeDiscarded = true;
+      this.queue.length = 0;
+      this.reorder.clear();
+    }
+    return p;
+  }
+
+  // Without DefaultDuration the indexer infers durations from the next block in the same batch.
+  // Restore normal batch boundaries before playback, including on a resume inside the opening GOP.
+  get needsPlaybackIndex() {
+    return this.mkv && this.probeBytes > 0 && this.info.tracks.some(t => !t.defaultDurationNs);
+  }
+
+  /** Return to the first storage sample without parsing a static moov twice. */
+  rewindIndex() {
+    if (this.container !== 'mp4' || this.wasm.x.aether_demux_rewind_index?.() !== 1) return false;
+    this.eof = false;
+    this.queue.length = 0;
+    this.reorder.clear();
+    return true;
   }
 
   /** Position the cursor on the verified keyframe at or before `timeUs` of the first video track
@@ -377,6 +436,43 @@ class WasmDemuxer {
     this.queue = [];
     this.reorder.clear();
     this.eof = false;
+  }
+
+  /** Preview a seek without moving the cursor. The first lookup may read Matroska Cues.
+   * Returns the keyframe time and byte offset (cluster offset for Matroska), or null. */
+  keyPoint(timeUs) {
+    if (!Number.isFinite(timeUs)) return null;
+    this.refresh();
+    const main = this._tracks.filter(t => !t.enhancementLayer);
+    const track = main.find(t => t.kind === 'video') ?? main[0];
+    if (!track) return null;
+    const scale = this.scale.get(track.id);
+    const point = this.wasm.demuxKeyPoint(track.id, Math.round(timeUs / scale));
+    return point ? { timeUs: Math.round(point.pts * scale), offset: point.offset } : null;
+  }
+
+  // This check runs while the viewer is still pressing keys. An absent
+  // cue table or sparse/unfinished index must not trigger any network read.
+  hasResidentJump(timeUs, throughUs) {
+    if (!this.source?.covers || this.needsPlaybackIndex) return false;
+    const video = this._tracks.find(t => !t.enhancementLayer && t.kind === 'video');
+    if (!video) return false;
+    const scale = this.scale.get(video.id);
+    const span = this.wasm.demuxSeekSpan(video.id, Math.floor(timeUs / scale), Math.ceil(throughUs / scale));
+    return !!span && span.every(Number.isSafeInteger) && span[0] >= 0 && span[1] > span[0] && this.source.covers(...span);
+  }
+
+  skipCuts(timeUs) {
+    this.refresh();
+    const t = this._tracks.find(x => !x.enhancementLayer && x.kind === 'video');
+    if (!t) return null;
+    const scale = this.scale.get(t.id);
+    return this.wasm.demuxSkipCuts?.(t.id, Math.floor(timeUs / scale))?.map(pts => Math.round(pts * scale));
+  }
+
+  async activeText(track, timeUs, active) {
+    if (!this.mkv || !this.wasm.x.aether_demux_active_text || !(timeUs > 0)) return null;
+    return readIndexedText(this.source, read => this.wasm.demuxActiveText(track, Math.round(timeUs * 1000), read), active);
   }
 
   /**
@@ -395,19 +491,22 @@ class WasmDemuxer {
         if (this.container === 'raw') this.applyInfo(this.wasm.demuxInfo());
         return null;
       }
-      const r = this.wasm.result();
+      // refresh() only replaces RESULT when a track or timeline break was discovered.
+      // In the steady state copy just the payload sent to the decoder, never the header.
+      const changed = this.wasm.x.aether_demux_revision() !== this.revision;
+      const r = changed ? this.wasm.result() : this.wasm.borrowResult();
       const view = new DataView(r.buffer, r.byteOffset, r.byteLength);
-      this.refresh();
+      if (changed) this.refresh();
       const trackId = Number(view.getBigUint64(0, true));
       if (!this.keep.has(trackId)) continue;
-      const s = this.scale.get(trackId);
+      const s = this.scale.get(trackId), late = this.delayUs.get(trackId) || 0;
       const f = view.getUint32(44, true);
       const pts = Number(view.getBigInt64(8, true));
       if (defer) {
         const packet = {
           trackId,
-          ptsUs: Math.round(pts * s),
-          dtsUs: Math.round(Number(view.getBigInt64(16, true)) * s),
+          ptsUs: Math.round(pts * s) - late,
+          dtsUs: Math.round(Number(view.getBigInt64(16, true)) * s) - late,
           durationUs: Math.round(Number(view.getBigInt64(24, true)) * s),
           key: (f & 1) !== 0,
           data: null,
@@ -419,8 +518,8 @@ class WasmDemuxer {
       }
       const packet = {
         trackId,
-        ptsUs: Math.round(pts * s),
-        dtsUs: Math.round(Number(view.getBigInt64(16, true)) * s),
+        ptsUs: Math.round(pts * s) - late,
+        dtsUs: Math.round(Number(view.getBigInt64(16, true)) * s) - late,
         durationUs: Math.round(Number(view.getBigInt64(24, true)) * s),
         key: (f & 1) !== 0,
         data: r.slice(RECORD_BYTES),
@@ -437,7 +536,10 @@ class WasmDemuxer {
   /** Fetches the payload of a packet read with `deferPayload`. */
   loadPayload(p) {
     if (!p.pending) return p;
-    const m = this.wasm.x.aether_demux_payload(BigInt(p.trackId), p.pending.offset, p.pending.size);
+    if (this.reads) this.reads.payloadEnd = Number(p.pending.offset) + p.pending.size;
+    let m;
+    try { m = this.wasm.x.aether_demux_payload(BigInt(p.trackId), p.pending.offset, p.pending.size); }
+    finally { if (this.reads) this.reads.payloadEnd = 0; }
     if (m < 0) this.wasm.fail('demux_payload', m, DEMUX_ERRORS);
     p.data = this.wasm.result();
     delete p.pending;
@@ -536,11 +638,16 @@ class WasmDemuxer {
  *   with `close({keepSource: true})`, whose cached blocks then serve the reopen (over HTTP the first megabytes are not fetched again)
  */
 export async function openDemuxer(source, opts = {}) {
-  const [src] = await Promise.all([opts.reuse ?? createSource(source), loadModule(opts.wasm).then(m => { sourceTrace.mark?.('wasm-ready'); return m; })]);
-  const wasm = new AetherWasm(moduleSync(), { read: (offset, dest) => src.read(offset, dest) });
+  // `onSource` hears the byte source as soon as it exists, before the header is read (the read can block its thread for seconds).
+  const made = (opts.reuse ? Promise.resolve(opts.reuse) : createSource(source)).then(s => { opts.onSource?.(s); return s; });
+  const [src] = await Promise.all([made, loadModule(opts.wasm).then(m => { sourceTrace.mark?.('wasm-ready'); return m; })]);
+  let reads = null;
+  const wasm = new AetherWasm(moduleSync(), { read: (offset, dest) => src.readWindow?.(offset, dest, reads?.most(offset, dest.length)) ?? src.read(offset, dest) });
   try {
     wasm.demuxOpen(src.length);
-    return new WasmDemuxer(wasm, src, wasm.demuxInfo());
+    const demuxer = new WasmDemuxer(wasm, src, wasm.demuxInfo());
+    if (demuxer.mkv) demuxer.reads = reads = new ReadWindow();
+    return demuxer;
   } catch (e) {
     src.close();
     throw e;
@@ -645,6 +752,32 @@ export function convertPacketTo81(packet, lengthSize = 4) {
  * hvcC SPS carry the carrier colour, and the original colour to apply later.
  * In-band SPS (hev1-style streams, as in many Matroska files) need `relabelPacketSps`.
  */
+/** `convertPacketTo81` for the FEL curve fold: the RPU keeps the stream's mapping, with `fold` (`doviFoldFit`) folded into the
+ *  luma polynomial when given. The enhancement layer is dropped. `onError` hears a refused RPU (the frame then plays on the previous
+ *  metadata). */
+export function convertPacketTo81Folded(packet, lengthSize = 4, fold = null, onError = null) {
+  const size = lengthSizeOf(lengthSize);
+  const data = packet.data ?? packet;
+  const out = [];
+  for (const n of dovi().doviSplit(data, size)) {
+    const bytes = data.subarray(n.offset, n.offset + n.length);
+    if (n.kind === 0) out.push(bytes);
+    else if (n.kind === 2) {
+      try { out.push(dovi().doviTo81Folded(bytes, fold)); }
+      catch (e) {
+        // Luma pivots other than the fit's: the mapping alone, which the platform still applies.
+        try { if (fold) out.push(dovi().doviTo81Folded(bytes, null)); onError?.(e); } catch (e2) { onError?.(e2); }
+      }
+    }
+  }
+  return frame(out, size);
+}
+
+/** The FEL curve fold's fit for one scene (`AetherWasm.doviFoldFit`): `{add, pivots}` or null. */
+export function felFoldFit(args) { return dovi().doviFoldFit(args); }
+/** Whether one type-62 RPU NAL opens a scene (scene_refresh_flag); false when it carries no display metadata or cannot be read. */
+export function rpuSceneRefresh(nal) { try { return !!dovi().doviRpuDisplay(nal).sceneRefresh; } catch { return false; } }
+
 export function relabelForChrome(track, patch = SDR_CARRIER) {
   const out = { ...track };
   let original = null;

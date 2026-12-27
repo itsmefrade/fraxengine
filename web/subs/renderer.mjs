@@ -9,8 +9,8 @@
 //   r.clear();                          // on seek: clears the canvas and PGS state
 //
 // Text formats (ASS/SSA, SRT, WebVTT) arrive from the Rust decoder already converted to one styled
-// cue model (see rust/aether-subs), so there is a single text drawing path. PGS display sets arrive as
-// positioned RGBA bitmaps and are scaled from the stream's video size to the video rect.
+// cue model (see rust/aether-subs), so there is a single text drawing path. PGS display sets and DVD (VobSub) pictures
+// arrive as positioned RGBA bitmaps and are scaled from the stream's video size to the video rect.
 //
 // SDR white level. The overlay is an SDR (sRGB) canvas composited over a video that may be HDR
 // (PQ/HLG, Dolby Vision). Browsers map SDR content to the HDR reference white (about 203 nit), so
@@ -20,10 +20,13 @@
 // white, in line with the 100 to 150 nit subtitle white that HDR players and Netflix guidance use.
 // Black, alpha and hue are unchanged. Use 1 for SDR video (`setWhiteLevel(1)`).
 
-import { openSubtitleDecoder, subtitleKind, KIND } from './subs-wasm.mjs';
+import { openSubtitleDecoder, subtitleKind, isBitmapKind, KIND } from './subs-wasm.mjs';
 
 export const DEFAULT_WHITE_LEVEL = 0.8;
 const MAX_STORED = 600;
+// Decoded PGS images are kept by bytes too: 600 sets of a dense 4K track (full-screen signs, karaoke) ran to hundreds of MB, enough
+// for a phone to close the tab. 64 MiB is AetherEngine's budget for the same store (AE#929); the farthest from the playhead go first.
+const MAX_STORED_BYTES = 64 << 20;
 
 function insertSorted(list, item, key) {
   let lo = 0, hi = list.length;
@@ -213,14 +216,21 @@ function defaultSurface(w, h, rgbaPixels) {
 /**
  * @param {HTMLCanvasElement|OffscreenCanvas} canvas transparent overlay canvas
  * @param {{whiteLevel?: number, forcedOnly?: boolean, wasm?: URL|string|ArrayBuffer|Uint8Array,
- *          createSurface?: (w:number,h:number,rgba:Uint8ClampedArray)=>any, maxStored?: number}} [opts]
+ *          createSurface?: (w:number,h:number,rgba:Uint8ClampedArray)=>any, maxStored?: number, maxStoredBytes?: number}} [opts]
  */
 export function createSubtitleRenderer(canvas, opts = {}) {
   const ctx = canvas.getContext('2d');
   const createSurface = opts.createSurface ?? defaultSurface;
   const maxStored = opts.maxStored ?? MAX_STORED;
+  const maxStoredBytes = opts.maxStoredBytes ?? MAX_STORED_BYTES;
   let whiteLevel = opts.whiteLevel ?? DEFAULT_WHITE_LEVEL;
   let forcedOnly = !!opts.forcedOnly;
+  // A host that shows the lines itself:
+  // `onDecoded` is handed what each packet decoded, `drawText: false` leaves text cues undrawn, and a picture set the host shows
+  // as text (`showAsText`) is not drawn either. A set not marked is drawn as the disc has it.
+  const onDecoded = opts.onDecoded ?? null;
+  const drawText = opts.drawText !== false;
+  const asText = new Set();
   let track = null;
   let kind = null;
   let dec = null;
@@ -241,14 +251,37 @@ export function createSubtitleRenderer(canvas, opts = {}) {
     list.sort((a, b) => key(a) - key(b));
   }
 
+  // A display's pixels, and its drawn surface when it has one (about as large again).
+  const displayBytes = d => (d.bitmaps || []).reduce((n, b) => n + (b.rgba?.byteLength || 0) * (b.surface ? 2 : 1), 0);
+  let storedBytes = 0;
+
+  // `nearUs` is where the store is read from (see ingest).
+  function pruneBytes(nearUs) {
+    if (storedBytes <= maxStoredBytes) return;
+    const far = displays.map((d, i) => ({ d, i, far: Math.abs(d.startUs - nearUs) })).sort((a, b) => b.far - a.far);
+    const drop = new Set();
+    for (const x of far) {
+      if (storedBytes <= maxStoredBytes * 0.8 || x.far < 1_000_000) break;   // what is on screen now stays
+      storedBytes -= displayBytes(x.d);
+      x.d.bitmaps = []; drop.add(x.d);
+    }
+    displays = displays.filter(d => !drop.has(d));
+  }
+
   function ingest(packet) {
     const r = dec.push(packet.ptsUs, packet.durationUs ?? 0, packet.data);
     if (r.cues) {
       // Text cues are never pruned: the decoder drops repeated packets, so a pruned cue could not come back after a seek.
       for (const c of r.cues) { c.id = nextId++; maxDur = Math.max(maxDur, c.e - c.s); insertSorted(cues, c, x => x.s); }
+      if (onDecoded && r.cues.length) onDecoded({ cues: r.cues });
     } else if (r.displays) {
       for (const d of r.displays) { d.id = nextId++; insertSorted(displays, d, x => x.startUs); }
+      if (onDecoded && r.displays.length) onDecoded({ displays: r.displays });
       prune(displays, d => d.startUs);
+      storedBytes = displays.reduce((n, d) => n + displayBytes(d), 0);
+      // Read-ahead runs in front of the playhead: the store centres on what is shown (lastNow). Sets decoded far from it are
+      // a jump's re-read, which lands before any render says so: those centre on themselves.
+      if (r.displays.length) { const newest = r.displays[r.displays.length - 1].startUs; pruneBytes(Math.abs(newest - lastNow) <= 120_000_000 ? lastNow : newest); }
     }
     lastSig = null;
   }
@@ -257,6 +290,7 @@ export function createSubtitleRenderer(canvas, opts = {}) {
     cues = [];
     maxDur = 0;
     displays = [];
+    storedBytes = 0;
     pending = [];
     lastSig = null;
   }
@@ -274,17 +308,19 @@ export function createSubtitleRenderer(canvas, opts = {}) {
   }
 
   function bitmapSurface(b) {
-    if (b.surface && b.surfaceLevel === whiteLevel) return b.surface;
+    // A PQ palette was already placed against the 203 nit graphics white when it was converted: not dimmed again.
+    const level = track?.pq && kind === KIND.pgs ? 1 : whiteLevel;
+    if (b.surface && b.surfaceLevel === level) return b.surface;
     let px = new Uint8ClampedArray(b.rgba);
-    if (whiteLevel < 1) {
+    if (level < 1) {
       for (let i = 0; i < px.length; i += 4) {
-        px[i] = Math.round(px[i] * whiteLevel);
-        px[i + 1] = Math.round(px[i + 1] * whiteLevel);
-        px[i + 2] = Math.round(px[i + 2] * whiteLevel);
+        px[i] = Math.round(px[i] * level);
+        px[i + 1] = Math.round(px[i + 1] * level);
+        px[i + 2] = Math.round(px[i + 2] * level);
       }
     }
     b.surface = createSurface(b.width, b.height, px);
-    b.surfaceLevel = whiteLevel;
+    b.surfaceLevel = level;
     return b.surface;
   }
 
@@ -328,10 +364,10 @@ export function createSubtitleRenderer(canvas, opts = {}) {
       let drawList = [];
       let sig = '';
       let animated = false;
-      if (kind === KIND.pgs) {
+      if (isBitmapKind(kind)) {
         const d = activeDisplay(nowUs);
-        if (d) { drawList = [d]; sig = `p${d.id}`; }
-      } else if (kind !== null && info) {
+        if (d && !asText.has(d.id)) { drawList = [d]; sig = `p${d.id}`; }
+      } else if (kind !== null && info && drawText) {
         const i = lastAtOrBefore(cues, nowUs, c => c.s);
         // Sorted by start; a cue that started up to `maxDur` ago can still be showing.
         for (let k = i; k >= 0 && cues[k].s >= nowUs - maxDur; k--) {
@@ -346,7 +382,7 @@ export function createSubtitleRenderer(canvas, opts = {}) {
       lastSig = animated ? null : key;
       wipe();
       if (!drawList.length || rect.width <= 0 || rect.height <= 0) return false;
-      if (kind === KIND.pgs) {
+      if (isBitmapKind(kind)) {
         const d = drawList[0];
         const sx = rect.width / d.videoWidth, sy = rect.height / d.videoHeight;
         let n = 0;
@@ -366,18 +402,21 @@ export function createSubtitleRenderer(canvas, opts = {}) {
       wipe();
       lastSig = null;
       pending = [];
-      if (kind === KIND.pgs) {
+      if (isBitmapKind(kind)) {
         displays = [];
         dec?.reset();
       }
     },
+
+    /** A picture set (`id` from `onDecoded`) the host shows as text is not drawn; `false` draws it again. */
+    showAsText(id, on = true) { if (on) asText.add(id); else asText.delete(id); lastSig = null; },
 
     setWhiteLevel(v) { whiteLevel = Math.min(1, Math.max(0.1, v)); lastSig = null; },
     get whiteLevel() { return whiteLevel; },
     /** PGS: draw only objects flagged forced (foreign-language parts) when true. */
     setForcedOnly(on) { forcedOnly = !!on; lastSig = null; },
     /** Cues parsed so far (text tracks) and display sets held (PGS), for diagnostics. */
-    stats() { return { cues: cues.length, displays: displays.length, ready: !!dec }; },
-    dispose() { gen++; dec?.close(); dec = null; track = null; kind = null; resetStores(); wipe(); },
+    stats() { return { cues: cues.length, displays: displays.length, displayBytes: storedBytes, ready: !!dec }; },
+    dispose() { gen++; dec?.close(); dec = null; track = null; kind = null; resetStores(); asText.clear(); wipe(); },
   };
 }

@@ -220,36 +220,41 @@ fn decode_window(
                         .ok_or_else(|| format!("missing bed plane for speaker {speaker}, mask {:x} coded {:x} rate {} planes {:?}", frame.output_mask, frame.coded_mask, frame.sample_rate, frame.samples.iter().map(|p| p.as_ref().map(|v| v.len())).collect::<Vec<_>>()))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            if session.heights
-                && !session.heights_seen
-                && (frame.sample_rate != 48000
-                    || order.len() != 8
-                    || !frame.x_present
-                    || frame.x_imax
-                    || XPresentation::detect(&frame) != Some(XPresentation::Height))
-            {
+            // The four fixed heights and the gain they were folded into the bed at. The standard presentation and the
+            // alternate (IMAX-labelled) ones carry the same quartet, the alternates after one to five objects that stay in
+            // the bed: D0 folds at unity, D1 and D3 at -3 dB (upstream AetherEngine 7.62.0, harletty-bridge's dca analysis);
+            // D4's fold is not measured and it plays as its bed.
+            let height_gain = match XPresentation::detect(&frame) {
+                Some(XPresentation::Height) => Some(23_170.0 / 32_768.0),
+                Some(XPresentation::ObjectD0 | XPresentation::ObjectsD0) => Some(1.0),
+                Some(XPresentation::ObjectsD1 | XPresentation::ObjectsD3) => Some(23_170.0 / 32_768.0),
+                _ => None,
+            };
+            let heights_here = frame.sample_rate == 48000
+                && order.len() == 8
+                && (frame.x_present || frame.x_imax)
+                && height_gain.is_some()
+                && frame.x_samples.len() >= 4;
+            if session.heights && !session.heights_seen && !heights_here {
                 session.heights = false;
             }
             if session.heights {
-                if frame.sample_rate != 48000
-                    || order.len() != 8
-                    || !frame.x_present
-                    || frame.x_imax
-                    || XPresentation::detect(&frame) != Some(XPresentation::Height)
-                {
-                    return Err("standard DTS:X 7.1.4 height presentation required".into());
+                if !heights_here {
+                    return Err("DTS:X 7.1.4 height presentation required".into());
                 }
                 session.heights_seen = true;
-                // Match the standard presentation's Q15 height fold used by
-                // the pinned decoder's reference frontend.
-                let fold = FoldPlan::standard_heights(23_170.0 / 32_768.0);
+                // Match the presentation's Q15 height fold used by the pinned decoder's reference frontend.
+                let fold = FoldPlan::standard_heights(height_gain.unwrap_or(1.0));
+                let feeds = frame.x_samples.len();
+                let mut x = frame.x_samples;
+                let quartet = x.split_off(feeds - 4);
                 for ((speaker, _), plane) in order.iter().zip(&mut planes) {
                     for (sample, bed) in plane.iter_mut().enumerate() {
-                        *bed = fold.clean(*speaker, *bed, sample, &frame.x_samples);
+                        *bed = fold.clean(*speaker, *bed, sample, &quartet);
                     }
                 }
                 labels.extend(["TFL", "TFR", "TBL", "TBR"]);
-                planes.extend(frame.x_samples);
+                planes.extend(quartet);
                 output.integer24 = None;
                 (frame.sample_rate, labels, planes, None)
             } else if !frame.lossless {

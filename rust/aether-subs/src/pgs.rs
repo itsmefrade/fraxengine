@@ -129,6 +129,8 @@ pub struct PgsDecoder {
     pres: Presentation,
     have_pres: bool,
     video: (u32, u32),
+    /// The track belongs to a PQ (HDR10, Dolby Vision) video: its palette is BT.2100 PQ and is converted to sRGB.
+    pq: bool,
 }
 
 impl Default for PgsDecoder {
@@ -150,13 +152,20 @@ impl PgsDecoder {
             pres: Presentation::default(),
             have_pres: false,
             video: (0, 0),
+            pq: false,
         }
+    }
+
+    /// A decoder for a track of a PQ video (UHD Blu-ray with HDR): its palette entries are taken from PQ to sRGB
+    /// against the 203 nit graphics white (`pq_to_srgb`).
+    pub fn with_pq(pq: bool) -> Self {
+        Self { pq, ..Self::new() }
     }
 
     /// Forgets all cached objects and palettes (seek, track switch). The next display set that is
     /// not an epoch start may reference missing objects and then draws nothing for them.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self::with_pq(self.pq);
     }
 
     /// Feeds one Matroska block (or any run of headerless segments) displayed from `pts_us`.
@@ -202,7 +211,10 @@ impl PgsDecoder {
         let ycc = vw > 720 || vh > 576;
         for e in b[2..].chunks_exact(5) {
             let (idx, y, cr, cb, a) = (e[0] as usize, e[1] as i32, e[2] as i32, e[3] as i32, e[4]);
-            let (r, g, bl) = ycbcr_to_rgb(y, cb, cr, ycc);
+            let (mut r, mut g, mut bl) = ycbcr_to_rgb(y, cb, cr, ycc);
+            if self.pq && a > 0 {
+                (r, g, bl) = pq_to_srgb(r, g, bl);
+            }
             pal[idx] = [r, g, bl, a];
         }
     }
@@ -402,6 +414,41 @@ fn fix(x: f64) -> i32 {
     (x * (1 << SCALEBITS) as f64 + 0.5) as i32
 }
 
+/// A PGS palette entry of a PQ video, as sRGB (AetherEngine #1006, upstream 7.62.0). A UHD Blu-ray with HDR video codes
+/// its palette in BT.2100 PQ with BT.2020 primaries, so read as SDR its white (PQ 0.62, about 294 nits) came out as 62 % grey.
+/// The entry (decoded with the BT.709 matrix, as above) is taken back to Y'CbCr, rebuilt as BT.2020 R'G'B', decoded to
+/// nits, placed against the BT.2408 graphics white of 203 nits, moved to BT.709 primaries and clipped to SDR.
+pub fn pq_to_srgb(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    const WHITE: f64 = 203.0;
+    let (r709, g709, b709) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+    let y = 0.2126 * r709 + 0.7152 * g709 + 0.0722 * b709;
+    let cb = (b709 - y) / 1.8556;
+    let cr = (r709 - y) / 1.5748;
+    let r2020 = y + 1.4746 * cr;
+    let b2020 = y + 1.8814 * cb;
+    let g2020 = (y - 0.2627 * r2020 - 0.0593 * b2020) / 0.6780;
+    let (lr, lg, lb) = (pq_nits(r2020) / WHITE, pq_nits(g2020) / WHITE, pq_nits(b2020) / WHITE);
+    (
+        srgb_encode(1.6605 * lr - 0.5876 * lg - 0.0728 * lb),
+        srgb_encode(-0.1246 * lr + 1.1329 * lg - 0.0083 * lb),
+        srgb_encode(-0.0182 * lr - 0.1006 * lg + 1.1187 * lb),
+    )
+}
+
+/// SMPTE ST 2084 EOTF: a PQ value (0 to 1) as nits.
+pub fn pq_nits(v: f64) -> f64 {
+    let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
+    let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+    let p = v.clamp(0.0, 1.0).powf(1.0 / m2);
+    10000.0 * ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1)
+}
+
+fn srgb_encode(linear: f64) -> u8 {
+    let v = linear.clamp(0.0, 1.0);
+    let e = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (e * 255.0).round() as u8
+}
+
 /// FFmpeg's `YUV_TO_RGB1_CCIR` / `_BT709` + `YUV_TO_RGB2_CCIR` (limited range in, full range out).
 pub fn ycbcr_to_rgb(y1: i32, cb1: i32, cr1: i32, bt709: bool) -> (u8, u8, u8) {
     let cb = cb1 - 128;
@@ -427,7 +474,12 @@ pub fn ycbcr_to_rgb(y1: i32, cb1: i32, cr1: i32, bt709: bool) -> (u8, u8, u8) {
 /// Parses a whole `.sup` file (or any `PG`-prefixed stream) into display sets with their ends
 /// resolved.
 pub fn parse_sup(data: &[u8]) -> Result<Vec<Display>, PgsError> {
-    let mut dec = PgsDecoder::new();
+    parse_sup_with(data, false)
+}
+
+/// `parse_sup` for a `.sup` that goes with a PQ video (a UHD disc's own subtitle file carries its PQ palette).
+pub fn parse_sup_with(data: &[u8], pq: bool) -> Result<Vec<Display>, PgsError> {
+    let mut dec = PgsDecoder::with_pq(pq);
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
@@ -493,6 +545,25 @@ mod tests {
         // Long run: 0x40 flag, 14 bit length 300 > width is clipped.
         let data = [0x00, 0xc1, 0x2c, 6, 0x00, 0x00];
         assert_eq!(decode_rle(&data, 4, 1), vec![6, 6, 6, 6]);
+    }
+
+    #[test]
+    fn a_pq_palette_white_is_white_and_black_stays_black() {
+        // PQ 0.62 (about 294 nits) is the disc's white: above the 203 nit graphics white, so it clips to 255.
+        let w = (0.62 * 255.0_f64).round() as u8;
+        assert_eq!(pq_to_srgb(w, w, w), (255, 255, 255));
+        assert_eq!(pq_to_srgb(0, 0, 0), (0, 0, 0));
+        // 203 nits itself is white too; a little under it, a light grey, never the 62 % of the SDR reading.
+        assert!((pq_nits(0.58) - 203.0).abs() < 5.0);
+        let (g, _, _) = pq_to_srgb(140, 140, 140);
+        assert!(g > 200, "PQ 0.55 reads as {g}");
+    }
+
+    #[test]
+    fn a_pq_decoder_converts_its_palette_and_keeps_it_through_reset() {
+        let mut d = PgsDecoder::with_pq(true);
+        d.reset();
+        assert!(d.pq);
     }
 
     #[test]

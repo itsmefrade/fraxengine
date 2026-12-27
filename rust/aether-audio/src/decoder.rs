@@ -9,6 +9,9 @@ use crate::{AudioError, TrueHdDecoder};
 pub enum Codec {
     /// `selection` is the TrueHD presentation index (3 is the usual full object presentation).
     TrueHd { presentation: u8 },
+    /// TrueHD with Atmos as 7.1.4, built from its lossless bed and steered by its objects ([`crate::atmos`]). A stream
+    /// without an object presentation plays its 7.1 (presentation 2) instead.
+    TrueHdAtmos,
     Dts,
     /// DTS-HD MA with the standard 7.1.4 height presentation (DTS:X).
     DtsX,
@@ -91,34 +94,64 @@ pub trait AudioDecoder {
     fn push_packet(&mut self, data: &[u8]) -> Result<(), DecodeError>;
     /// Next decoded block, or `None` when more input is needed.
     fn pull(&mut self) -> Result<Option<PcmBlock>, DecodeError>;
+    /// No more input: what the decoder still holds comes out of the next pulls (TrueHD Atmos's 2048 frames).
+    fn finish(&mut self) {}
 }
 
 pub fn open(codec: Codec) -> Result<Box<dyn AudioDecoder>, DecodeError> {
     Ok(match codec {
         Codec::TrueHd { presentation } => Box::new(TrueHd(
             TrueHdDecoder::new(usize::from(presentation)).map_err(DecodeError::TrueHd)?,
+            Some(Vec::new()),
+            None,
         )),
+        Codec::TrueHdAtmos => Box::new(TrueHdAtmos { atmos: Some(crate::atmos::TrueHdAtmos::new()), plain: None, replay: Vec::new() }),
         Codec::Dts => Box::new(Dts { session: DtsSession::new(), ready: None }),
         Codec::DtsX => Box::new(Dts { session: DtsSession::with_heights(), ready: None }),
-        Codec::Ac3 | Codec::Eac3 => Box::new(Ac3 { decoder: aether_ac3::Decoder::new(), ready: Default::default(), joc_enabled: true, joc: None }),
+        Codec::Ac3 | Codec::Eac3 => Box::new(Ac3 { decoder: aether_ac3::Decoder::new(), ready: Default::default(), joc_enabled: true, joc: None, layout: None, odd: None }),
         Codec::Pcm(params) => Box::new(PcmDecoder::new(params)?),
     })
 }
 
-struct TrueHd(TrueHdDecoder);
+/// The decoder, the bytes before its first block (the extractor skips to a major sync), and a block held behind the
+/// silence that stands for what was skipped: the player counts frames from the first packet's time, so every access
+/// unit keeps its place after a start mid-stream.
+struct TrueHd(TrueHdDecoder, Option<Vec<u8>>, Option<PcmBlock>);
 
 impl AudioDecoder for TrueHd {
     fn push_packet(&mut self, data: &[u8]) -> Result<(), DecodeError> {
+        if let Some(h) = &mut self.1 {
+            if h.len() < crate::MAX_PENDING_BYTES {
+                h.extend_from_slice(&data[..data.len().min(crate::MAX_PENDING_BYTES - h.len())]);
+            }
+        }
         self.0.push(data).map_err(DecodeError::TrueHd)
     }
     fn pull(&mut self) -> Result<Option<PcmBlock>, DecodeError> {
+        if let Some(b) = self.2.take() {
+            return Ok(Some(b));
+        }
         let Some(b) = self.0.pull().map_err(DecodeError::TrueHd)? else {
             return Ok(None);
         };
+        let skipped = self.1.take().map_or(0, |h| crate::atmos::access_units_in(&h[..(b.input_offset as usize).min(h.len())]));
+        let block = Self::block(b);
+        if skipped > 0 {
+            let n = (skipped * block.frames).min(2 * block.sample_rate as usize);
+            let silence = PcmBlock { frames: n, samples: Planar::I32(vec![vec![0; n]; block.labels.len()]), ..block.clone() };
+            self.2 = Some(block);
+            return Ok(Some(silence));
+        }
+        Ok(Some(block))
+    }
+}
+
+impl TrueHd {
+    fn block(b: crate::AudioBlock) -> PcmBlock {
         let planes = (0..b.channels)
             .map(|c| b.pcm.iter().skip(c).step_by(b.channels).copied().collect())
             .collect();
-        Ok(Some(PcmBlock {
+        PcmBlock {
             sample_rate: b.sample_rate,
             frames: b.frames,
             labels: b.labels.iter().map(|l| layout::canonical(l).unwrap_or(l.as_str()).to_owned()).collect(),
@@ -127,7 +160,82 @@ impl AudioDecoder for TrueHd {
             joc: false,
             joc_objects: 0,
             joc_rendered: false,
+        }
+    }
+}
+
+/// Bytes kept to replay into the plain decoder if the stream turns out not to be Atmos (decided at its first major sync).
+const ATMOS_REPLAY_BYTES: usize = 1 << 20;
+
+struct TrueHdAtmos {
+    atmos: Option<crate::atmos::TrueHdAtmos>,
+    plain: Option<TrueHd>,
+    replay: Vec<u8>,
+}
+
+impl TrueHdAtmos {
+    fn to_plain(&mut self) -> Result<(), DecodeError> {
+        self.atmos = None;
+        let mut plain = TrueHd(TrueHdDecoder::new(2).map_err(DecodeError::TrueHd)?, Some(Vec::new()), None);
+        for chunk in std::mem::take(&mut self.replay).chunks(crate::MAX_PUSH_BYTES) {
+            plain.push_packet(chunk)?;
+        }
+        self.plain = Some(plain);
+        Ok(())
+    }
+}
+
+impl AudioDecoder for TrueHdAtmos {
+    fn finish(&mut self) {
+        if let Some(a) = &mut self.atmos {
+            a.finish();
+        }
+    }
+    fn push_packet(&mut self, data: &[u8]) -> Result<(), DecodeError> {
+        if let Some(p) = &mut self.plain {
+            return p.push_packet(data);
+        }
+        let a = self.atmos.as_mut().unwrap();
+        if !a.is_atmos() && self.replay.len() + data.len() <= ATMOS_REPLAY_BYTES {
+            self.replay.extend_from_slice(data);
+        }
+        a.push(data).map_err(|e| DecodeError::TrueHd(match e {
+            crate::atmos::Error::PendingLimit => AudioError::PendingLimit,
+            _ => AudioError::Framing,
         }))
+    }
+    fn pull(&mut self) -> Result<Option<PcmBlock>, DecodeError> {
+        if let Some(p) = &mut self.plain {
+            return p.pull();
+        }
+        let a = self.atmos.as_mut().unwrap();
+        match a.pull() {
+            Ok(Some(b)) => {
+                self.replay = Vec::new();
+                Ok(Some(PcmBlock {
+                    sample_rate: b.sample_rate,
+                    frames: b.planes[0].len(),
+                    labels: crate::atmos::LABELS.iter().map(|l| (*l).to_owned()).collect(),
+                    samples: Planar::F32(b.planes),
+                    lossless: false,
+                    joc: false,
+                    joc_objects: 0,
+                    joc_rendered: false,
+                }))
+            }
+            Ok(None) => {
+                if a.is_atmos() {
+                    self.replay = Vec::new();
+                }
+                Ok(None)
+            }
+            Err(crate::atmos::Error::NotAtmos) => {
+                self.to_plain()?;
+                self.pull()
+            }
+            Err(crate::atmos::Error::PendingLimit) => Err(DecodeError::TrueHd(AudioError::PendingLimit)),
+            Err(crate::atmos::Error::Framing) => Err(DecodeError::TrueHd(AudioError::Framing)),
+        }
     }
 }
 
@@ -184,6 +292,10 @@ struct Ac3 {
     ready: std::collections::VecDeque<PcmBlock>,
     joc_enabled: bool,
     joc: Option<crate::joc::JocRenderer>,
+    /// The layout being played, and a different one seen on the frames just before (how many in a row): one damaged frame
+    /// does not change the route (upstream AetherEngine 7.70.0).
+    layout: Option<(u32, Vec<String>)>,
+    odd: Option<(Vec<String>, u32)>,
 }
 
 /// Canonical label of an `aether-ac3` channel (its bit numbers are FFmpeg's `AV_CH_*`).
@@ -220,6 +332,13 @@ impl AudioDecoder for Ac3 {
                 continue;
             }
             let au = &rest_before[..used];
+            // A frame whose CRC fails is not played: it is that long a silence in the layout playing (upstream 7.70.0).
+            if !f.crc_ok {
+                if let Some(block) = self.silence(f.frames) {
+                    self.ready.push_back(block);
+                }
+                continue;
+            }
             if f.is_joc && self.joc_enabled && f.frames == aether_joc::FRAME_SAMPLES {
                 let r = self.joc.get_or_insert_with(crate::joc::JocRenderer::new).process(au, &f);
                 if let Ok(Some(r)) = r {
@@ -237,7 +356,25 @@ impl AudioDecoder for Ac3 {
                 }
                 // JOC side information that does not decode: this block falls back to the bed.
             }
-            let labels = f.layout.channels().iter().map(|c| ac3_label(*c).to_owned()).collect();
+            let labels: Vec<String> = f.layout.channels().iter().map(|c| ac3_label(*c).to_owned()).collect();
+            // A new layout counts after three frames in a row; until then such a frame is a silence in the layout playing.
+            if let Some((_, playing)) = &self.layout {
+                if *playing != labels {
+                    let run = match &self.odd {
+                        Some((seen, n)) if *seen == labels => n + 1,
+                        _ => 1,
+                    };
+                    if run < LAYOUT_CHANGE_FRAMES {
+                        self.odd = Some((labels, run));
+                        if let Some(block) = self.silence(f.frames) {
+                            self.ready.push_back(block);
+                        }
+                        continue;
+                    }
+                }
+            }
+            self.odd = None;
+            self.layout = Some((f.sample_rate, labels.clone()));
             let planes = (0..f.channels()).map(|c| f.channel(c).to_vec()).collect();
             self.ready.push_back(PcmBlock {
                 sample_rate: f.sample_rate,
@@ -254,6 +391,26 @@ impl AudioDecoder for Ac3 {
     }
     fn pull(&mut self) -> Result<Option<PcmBlock>, DecodeError> {
         Ok(self.ready.pop_front())
+    }
+}
+
+/// Frames in a row a new AC-3 / E-AC-3 layout must hold before the route follows it.
+const LAYOUT_CHANGE_FRAMES: u32 = 3;
+
+impl Ac3 {
+    /// `frames` of silence in the layout playing; None before any frame has played.
+    fn silence(&self, frames: usize) -> Option<PcmBlock> {
+        let (rate, labels) = self.layout.as_ref()?;
+        Some(PcmBlock {
+            sample_rate: *rate,
+            frames,
+            labels: labels.clone(),
+            samples: Planar::F32(vec![vec![0.0; frames]; labels.len()]),
+            lossless: false,
+            joc: false,
+            joc_objects: 0,
+            joc_rendered: false,
+        })
     }
 }
 
