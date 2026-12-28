@@ -205,6 +205,10 @@ Vision processing; the default keeps it), `?peak=<nits>` and
 | [web/fel/README.md](web/fel/README.md) | the WebGPU Dolby Vision compositor |
 | [measurements/](measurements/README.md) | measurement records |
 
+## Our other projects
+
+[Previews](https://github.com/itsmefrade/previews) generates timeline thumbnails for Jellyfin and AIOStreams.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
