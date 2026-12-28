@@ -14,7 +14,7 @@
 
 ---
 
-**[Build from source](#installation)** · [Quick start](#quick-start) · [Release notes](https://github.com/itsmefrade/fraxengine/releases/latest)
+**[Live demo](https://labs.irisflix.org/engine)** · [Build from source](#installation) · [Quick start](#quick-start) · [Release notes](https://github.com/itsmefrade/fraxengine/releases/latest)
 
 ## Architecture and origins
 
